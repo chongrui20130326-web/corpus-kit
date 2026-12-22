@@ -201,3 +201,13 @@ CORRECT_MODEL=deepseek-v4-pro node tools/correct-roles-per-chapter.mjs work/书
 ## 许可
 
 MIT，见 [LICENSE](LICENSE)。架构细节见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+# 模块化启动
+
+可用 `npm run backend`、`npm run frontend` 分别启动后端和独立前端；`npm run clean-number` 单独启动清洗与编号工具。原启动命令继续可用。
+
+模型、Prompt 和清洗编号的边界、配置与接口见 [模块启动与 API](docs/MODULE-APIS.md)。
+
+
+## 模块化启动（1.8.1）
+
+需要 Node.js 24 或更新版本，不需要 `npm install`。Windows 可运行 `start.cmd` 启动主程序，或执行 `node app.mjs --root work --port 4173 --no-open`。独立前端与清洗编号工具的启动方式和接口边界见 [`docs/MODULE-APIS.md`](docs/MODULE-APIS.md)。软件不包含 LocalAI/Ollama 模型文件；请在设置中连接本地兼容接口。小说书库和运行日志由 `.gitignore` 排除。

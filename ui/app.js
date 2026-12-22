@@ -1,3 +1,5 @@
+import { decodeNovel } from '/novel-encoding.js';
+
 function renderAdvice(data) {
   // 新版：基于人物卡与场景分析
   if (Array.isArray(data.人物一致性)) {
@@ -566,7 +568,7 @@ function setupNumbering() {
     $('numberRun').disabled = true;
     log('编号中…');
     try {
-      const content = await numberState.file.text();
+      const content = decodeNovel(new Uint8Array(await numberState.file.arrayBuffer())).text;
       const examples = [];
       const response = await fetch('/api/number/run', {
         method: 'POST',
@@ -810,23 +812,38 @@ function setupClean() {
   let fileName = '';
   let cleaned = '';
   let cleanDoc = null;
+  let bookNameEdited = false;
+  let fileRevision = 0;
+  $('cleanBookName').addEventListener('input', () => { bookNameEdited = true; });
 
   const status = (text) => { $('cleanStatus').textContent = text; };
+  const clearResult = () => {
+    cleaned = ''; cleanDoc = null;
+    for (const id of ['cleanBookNameOut', 'cleanTocOut', 'cleanTocCount', 'cleanBodyOut', 'cleanBodyCount', 'cleanStats', 'cleanIssues']) $(id).textContent = '';
+    $('cleanNumber').disabled = true;
+  };
 
   $('cleanPick').addEventListener('click', () => input.click());
   input.addEventListener('change', async () => {
     const file = input.files && input.files[0];
     if (!file) return;
+    const revision = ++fileRevision;
+    clearResult();
+    fileText = '';
+    bookNameEdited = false;
+    $('cleanRun').disabled = true;
     fileName = file.name;
-    fileText = await file.text();
-    $('cleanFileName').textContent = file.name + '（' + fileText.length + ' 字）';
+    const decoded = decodeNovel(new Uint8Array(await file.arrayBuffer()));
+    if (revision !== fileRevision) return;
+    fileText = decoded.text;
+    $('cleanFileName').textContent = file.name + '（' + fileText.length + ' 字 · ' + decoded.encodingLabel + '）';
     // 书名自动带出：去掉扩展名和常见的清洗/日期后缀
     const defaultTitle = file.name
       .replace(/\.[^.]+$/, '')
       .replace(/[_\-\s]*(清洗后|清洗|校对|整理|副本)[_\-\s]*\d{6,8}$/, '')
       .replace(/[_\-\s]*\d{8}$/, '')
       .trim();
-    if (!$('cleanBookName').value.trim()) $('cleanBookName').value = defaultTitle;
+    if (!bookNameEdited) $('cleanBookName').value = defaultTitle;
     $('cleanRun').disabled = false;
     status('已选择：' + file.name);
   });
@@ -834,24 +851,28 @@ function setupClean() {
 
   $('cleanRun').addEventListener('click', async () => {
     if (!fileText) return;
+    const revision = fileRevision;
+    clearResult();
     $('cleanRun').disabled = true;
-    status('清洗中…');
+    status('正在用模型识别书名和章节，随后清洗正文…');
     try {
       const response = await fetch('/api/clean/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: fileName || '未命名.txt', content: fileText, ai: $('cleanAi').checked, bookName: $('cleanBookName').value.trim() }),
+        body: JSON.stringify({ name: fileName || '未命名.txt', content: fileText, ai: $('cleanAi').checked, bookName: bookNameEdited ? $('cleanBookName').value.trim() : '' }),
       });
       const data = await response.json().catch(() => ({}));
+      if (revision !== fileRevision) return;
       if (!data.ok) { status('失败：' + (data.error || '未知错误')); return; }
       cleaned = data.structuredText || data.text || '';
       cleanDoc = data.cleanDoc || null;
+      if (!bookNameEdited && data.bookName) $('cleanBookName').value = data.bookName;
       const s = data.summary?.stats || data.summary || {};
       const doc = data.cleanDoc || {};
       $('cleanBookNameOut').textContent = doc['书名'] || data.bookName || '—';
       const toc = doc['目录'] || [];
       $('cleanTocOut').textContent = toc.length ? toc.join('\n') : '（没有识别到章节）';
-      $('cleanTocCount').textContent = toc.length ? '(' + toc.length + ' 章)' : '';
+      $('cleanTocCount').textContent = toc.length ? '(' + (data.chapterCount ?? toc.length) + ' 章 / ' + toc.length + ' 项)' : '';
       $('cleanBodyOut').textContent = String(doc['正文'] || cleaned || '').slice(0, 40000) || '（空）';
       $('cleanBodyCount').textContent = doc['正文'] ? '(' + doc['正文'].length + ' 字)' : '';
       $('cleanStats').textContent = [
@@ -861,6 +882,8 @@ function setupClean() {
         '规则修复 ' + (s.ruleApplied ?? 0) + ' 处，模型复核 ' + (s.aiApplied ?? 0) + ' 处',
         '问题 ' + (data.issueCount ?? 0) + ' 条',
         '章节 ' + (data.chapterCount ?? 0) + ' 个（已生成目录与正文结构）',
+        '章节模型确认 ' + (data.chapterValidation?.modelChapters ?? 0) + ' 个',
+        '目录策略 ' + (data.chapterValidation?.strategy === 'model-approved-template' ? '模型确认格式＋全量模板匹配；逐条复核 ' + (data.chapterValidation.reviewed ?? 0) + ' 项' : '逐条语义识别'),
       ].join('\n');
       const issues = (data.issues || []).slice(0, 40).map((item) => {
         const title = item.title || item.label || item.kind || '问题';
@@ -872,9 +895,9 @@ function setupClean() {
       $('cleanNumber').disabled = false;
       status('清洗完成 · ' + (data.issueCount ?? 0) + ' 条问题（左侧前 4 万字预览）');
     } catch (error) {
-      status('失败：' + error.message);
+      if (revision === fileRevision) status('失败：' + error.message);
     } finally {
-      $('cleanRun').disabled = false;
+      if (revision === fileRevision) $('cleanRun').disabled = false;
     }
   });
 
@@ -1314,6 +1337,39 @@ function showWfToast(text, isError) {
   el.textContent = text;
   clearTimeout(showWfToast.timer);
   showWfToast.timer = setTimeout(() => { el.hidden = true; }, 8000);
+}
+
+async function loadIntegrity() {
+  const box = $('wfIntegrity');
+  if (!box) return;
+  const id = $('wfBook')?.value || $('book')?.value;
+  if (!id) { box.innerHTML = ''; return; }
+  box.innerHTML = '<div class="wf-empty">一致性体检中…</div>';
+  const data = await fetch('/api/integrity?id=' + encodeURIComponent(id)).then((r) => r.json()).catch(() => null);
+  renderIntegrity(data);
+}
+
+function renderIntegrity(data) {
+  const box = $('wfIntegrity');
+  if (!box) return;
+  if (!data || data.error) {
+    box.innerHTML = '<div class="wf-empty">体检失败：' + esc((data && data.error) || '无返回') + '</div>';
+    return;
+  }
+  const badge = { ok: '通过', warn: '有警告', error: '有错误' }[data.worst] || '—';
+  const rows = (data.checks || []).map((c) => ''
+    + '<div class="wf-row"><span class="dot ' + c.status + '"></span>'
+    + '<span class="k">' + esc(c.label) + '</span>'
+    + '<span class="v">' + esc(c.detail) + '</span>'
+    + (c.fix ? '<span class="fix">建议：' + esc(c.fix) + '</span>' : '')
+    + '</div>').join('');
+  box.innerHTML = '<div class="wf-ih">工程一致性'
+    + '<span class="badge ' + data.worst + '">' + badge + '</span>'
+    + '<span class="ch-meta">' + data.sentences + ' 句 · ' + data.scenes + ' 场</span>'
+    + '<button class="ghost" id="wfIntegrityBtn" type="button" style="margin-left:auto">重新体检</button>'
+    + '</div>' + rows;
+  const btn = $('wfIntegrityBtn');
+  if (btn) btn.onclick = () => loadIntegrity();
 }
 
 async function loadWorkflow() {
@@ -1972,6 +2028,44 @@ function setupPrompts() {
   if (setupPrompts.done) return;
   setupPrompts.done = true;
   loadPromptList();
+  const openCreate = (child = false) => {
+    $('pmCreatePanel').hidden = false;
+    $('pmNewParent').value = child ? (window.__pmId || '') : '';
+    $('pmNewFeature').value = child ? (window.__pmMeta?.feature || window.__pmMeta?.tab || '') : '';
+    $('pmNewOrder').value = child ? String((window.__pmMeta?.order || 1) + 1) : '1';
+    $('pmNewId').focus();
+  };
+  $('pmAdd')?.addEventListener('click', () => openCreate(false));
+  $('pmAddChild')?.addEventListener('click', () => openCreate(true));
+  $('pmCancel')?.addEventListener('click', () => { $('pmCreatePanel').hidden = true; });
+  $('pmCreate')?.addEventListener('click', async () => {
+    const body = {
+      id: $('pmNewId').value.trim(), feature: $('pmNewFeature').value.trim(),
+      title: $('pmNewTitle').value.trim(), path: $('pmNewPath').value.trim(),
+      parentId: $('pmNewParent').value.trim(), order: Number($('pmNewOrder').value) || 1,
+      create: true, text: $('pmNewText').value,
+    };
+    const data = await fetch('/api/prompts/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then((r) => r.json()).catch(() => null);
+    if (!data?.ok) { $('pmHint').textContent = '注册失败：' + (data?.error || '请求失败'); return; }
+    $('pmCreatePanel').hidden = true;
+    window.__pmPending = body.id;
+    $('pmHint').textContent = '已创建：' + data.item.path;
+    loadPromptList();
+  });
+  $('pmRun')?.addEventListener('click', async () => {
+    const feature = window.__pmMeta?.feature || window.__pmMeta?.tab || '';
+    if (!feature) { $('pmHint').textContent = '请先选择已注册的 Prompt'; return; }
+    let vars = {};
+    try { vars = JSON.parse($('pmRunVars').value.trim() || '{}'); } catch { $('pmHint').textContent = '变量必须是 JSON 对象'; return; }
+    $('pmRun').disabled = true;
+    $('pmRunResult').hidden = false;
+    $('pmRunResult').textContent = '运行中…';
+    try {
+      const data = await fetch('/api/prompts/execute', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ feature, vars }) }).then((r) => r.json());
+      $('pmRunResult').textContent = data.ok ? data.steps.map((step) => step.id + '\n' + step.content).join('\n\n') : '运行失败：' + data.error;
+    } catch (error) { $('pmRunResult').textContent = '运行失败：' + error.message; }
+    finally { $('pmRun').disabled = false; }
+  });
   $('pmSave')?.addEventListener('click', async () => {
     const id = window.__pmId;
     if (!id) return;
@@ -2010,7 +2104,7 @@ async function loadPromptList() {
       const badge = (p.order && p.order > 0)
         ? '<span class="pm-order">' + p.order + '</span> '
         : '<span class="pm-order ref">参考</span> ';
-      html.push('<div class="pm-item" data-id="' + esc(p.id) + '">' + badge + esc(p.title)
+      html.push('<div class="pm-item' + (p.parentId ? ' pm-child' : '') + '" data-id="' + esc(p.id) + '">' + badge + esc(p.title)
         + (p.customized ? ' <span class="tc-badge done">已改</span>' : '')
         + '<small>' + esc(p.note || '') + '　' + p.length + ' 字</small></div>');
     }
@@ -2040,10 +2134,12 @@ async function loadPromptItem(id) {
   const data = await fetch('/api/prompts/item?id=' + encodeURIComponent(id)).then((r) => r.json()).catch(() => null);
   if (!data) return;
   window.__pmId = id;
+  window.__pmMeta = data.meta || {};
   $('pmText').value = data.text || '';
   if (typeof renderPromptPreview === 'function') renderPromptPreview(data.text || '');
   const ph = (data.meta && data.meta.placeholders) ? data.meta.placeholders : [];
   $('pmMeta').textContent = (data.meta?.title || id) + '　占位符：' + (ph.length ? ph.map((x) => '{{' + x + '}}').join(' ') : '无');
+  $('pmFile').textContent = data.meta?.file ? ('文件：' + data.meta.file + '　功能：' + data.meta.feature + (data.meta.parentId ? '　子页：' + data.meta.parentId : '')) : '';
   $('pmHint').textContent = '';
 }
 
@@ -2060,6 +2156,8 @@ function setupCardBoard() {
   })();
   $('cdBook')?.addEventListener('change', () => loadCardBoardChapters());
   $('cdRun')?.addEventListener('click', () => runCardBoard());
+  $('cdTabScene')?.addEventListener('click', () => { window.__cardTab = 'scene'; $('cdTabScene').classList.add('active'); $('cdTabSummary')?.classList.remove('active'); if (window.__cardName) renderCard(window.__cardName); });
+  $('cdTabSummary')?.addEventListener('click', () => { window.__cardTab = 'summary'; $('cdTabSummary').classList.add('active'); $('cdTabScene')?.classList.remove('active'); if (window.__cardName) renderCard(window.__cardName); });
 }
 
 async function loadCardBoardChapters() {
@@ -2074,6 +2172,10 @@ async function loadCardBoardChapters() {
   await loadCards();
 }
 async function loadCards() {
+  if (!($('cdBook')?.value || $('book')?.value)) {
+    const bs = await fetch('/api/books').then((r) => r.json()).catch(() => []);
+    if (Array.isArray(bs) && bs.length && $('book')) $('book').value = bs[0].id;
+  }
   const id = $('cdBook')?.value || $('book')?.value;
   if (!id || !$('cdChars')) return;
   // 显示当前标签页实际使用的模型
@@ -2133,11 +2235,114 @@ function renderCard(name) {
     }
     return html;
   };
+  window.__cardName = name;
+  if ((window.__cardTab || 'scene') === 'summary') { renderCardSummary(name, card); return; }
   $('cdBody').innerHTML = '<div class="ct-h" style="font-size:15px">' + esc(name) + '</div>' + keys.map(rows).join('');
 }
 
 
 
+
+
+/** 形象汇总：把每场的同类型条目增量合并，不按场景分组 */
+function renderCardSummary(name, card) {
+  const SCALARS = ['身份', '年龄', '外貌', '衣着', '身体', '性格', '语言风格', '能力与弱点', '情欲偏好', '变化轨迹', '矛盾点'];
+  const LISTS = [
+    ['外貌档案', '描写'], ['衣着档案', '描写'], ['身体档案', '描写'], ['性格档案', '表现'],
+    ['语言档案', '原话'], ['习惯动作', '动作'], ['关系网', '对象'], ['重要经历', '事件'],
+    ['性爱姿势', '姿势'], ['淫语言录', '原话'], ['性反应', '反应'], ['敏感点', '部位'], ['性爱描写', '原文'],
+  ];
+  const blocks = card.scenes || card.chapters || {};
+  const sceneIds = Object.keys(blocks).sort((a, b) => Number(String(a).replace(/\D/g, '')) - Number(String(b).replace(/\D/g, '')));
+
+  const norm = (s) => String(s || '').replace(/\s+/g, '').replace(/[，。；、,.!?！？"「」『』（）()]/g, '');
+  const itemKey = (item) => {
+    if (typeof item === 'string') return norm(item);
+    const copy = { ...item };
+    delete copy['句'];
+    delete copy['原文'];
+    return norm(Object.values(copy).join('|'));
+  };
+
+  // 标量：收集后把「互相包含」的说法并成一条，保留信息量最大的
+  const scalarVals = new Map();
+  for (const key of SCALARS) {
+    const raw = new Map();
+    for (const sid of sceneIds) {
+      const v = blocks[sid]?.[key];
+      const text = String(v || '').trim();
+      if (!text) continue;
+      if (!raw.has(text)) raw.set(text, new Set());
+      raw.get(text).add(sid);
+    }
+    if (!raw.size) continue;
+    const list = [...raw.entries()].map(([text, scenes]) => ({ text, scenes, n: norm(text) }));
+    list.sort((a, b) => b.n.length - a.n.length);
+    const bigrams = (s) => { const out = new Set(); for (let i = 0; i < s.length - 1; i += 1) out.add(s.slice(i, i + 2)); return out; };
+    const sim = (a, b) => {
+      if (!a.size || !b.size) return 0;
+      let inter = 0;
+      for (const g of a) if (b.has(g)) inter += 1;
+      return inter / (a.size + b.size - inter);
+    };
+    const kept = [];
+    for (const item of list) {
+      const g = bigrams(item.n);
+      const hit = kept.find((k) => k.n.includes(item.n) || item.n.includes(k.n) || sim(k.g, g) >= 0.55);
+      if (hit) { for (const s of item.scenes) hit.scenes.add(s); }
+      else kept.push({ text: item.text, scenes: item.scenes, n: item.n, g });
+    }
+    kept.sort((a, b) => b.scenes.size - a.scenes.size);
+    scalarVals.set(key, kept.slice(0, 12).map((k) => [k.text, k.scenes]));
+  }
+
+  // 列表：跨场按内容去重；同类目过多时只展示前 200 条
+  const merged = new Map();
+  const CAP = 200;
+  for (const [k] of LISTS) {
+    const map = new Map();
+    for (const sid of sceneIds) {
+      const list = blocks[sid]?.[k];
+      if (!Array.isArray(list)) continue;
+      for (const item of list) {
+        const key = itemKey(item);
+        if (!key) continue;
+        if (!map.has(key)) map.set(key, { item, scenes: new Set() });
+        map.get(key).scenes.add(sid);
+      }
+    }
+    if (map.size) merged.set(k, { entries: [...map.values()], total: map.size });
+  }
+
+  const line = (item) => {
+    if (typeof item === 'string') return esc(item);
+    const head = Object.entries(item).filter(([k]) => k !== '句' && k !== '原文').map(([, v]) => esc(String(v))).join(' ｜ ');
+    const quote = item['原文'] ? '<div class="cd-quote">「' + esc(String(item['原文'])) + '」' + (item['句'] ? ' <span class="lk-s">S' + esc(String(item['句'])) + '</span>' : '') + '</div>' : (item['句'] ? ' <span class="lk-s">S' + esc(String(item['句'])) + '</span>' : '');
+    return head + quote;
+  };
+
+  let html = '<div class="ct-h" style="font-size:15px">' + esc(name) + '　<span class="ch-meta">形象汇总</span></div>';
+  html += '<div class="cd-sum-head"><span>覆盖场景 ' + sceneIds.length + '</span><span>标量 ' + scalarVals.size + ' 类</span><span>列表 ' + merged.size + ' 类</span></div>';
+
+  for (const [k, list] of scalarVals) {
+    html += '<div class="ct-h">' + esc(k) + '<span class="cd-sum-count">' + list.length + ' 种说法</span></div>';
+    for (const [text, scenes] of list) {
+      html += '<div class="cd-field"><span class="k"></span><span>' + esc(text) + '<span class="cd-sum-count">' + scenes.size + ' 场</span></span></div>';
+    }
+  }
+
+  for (const [k, info] of merged) {
+    const entries = info.entries;
+    entries.sort((a, b) => b.scenes.size - a.scenes.size);
+    const shown = entries.slice(0, CAP);
+    html += '<details class="ct-fold" open><summary>' + esc(k) + '（' + info.total + ' 条）</summary>'
+      + shown.map((e) => '<div class="cd-field"><span class="k"></span><span>' + line(e.item) + '<span class="cd-sum-count">' + e.scenes.size + ' 场</span></span></div>').join('')
+      + (entries.length > CAP ? '<div class="ch-meta" style="padding:6px 0">仅显示前 ' + CAP + ' 条（共 ' + info.total + ' 条）</div>' : '')
+      + '</details>';
+  }
+  if (!scalarVals.size && !merged.size) html += '<div class="number-empty">这个角色还没有可汇总的内容</div>';
+  $('cdBody').innerHTML = html;
+}
 
 async function runCardBoard() {
   const id = $('cdBook')?.value || $('book')?.value;
@@ -3199,7 +3404,7 @@ function setupScenesView() {
   $('svImport').addEventListener('click', async () => {
     const id = $('svBookSel')?.value || $('book')?.value;
     if (!id) return;
-    $('svMeta').textContent = '重新切分全书（每章一次模型调用，约 10 秒/章）…';
+    $('svMeta').textContent = '正在按章、分批识别真实转场；连续内容可不切分，耗时取决于原文长度和模型…';
     $('svImport').disabled = true;
     try {
       const r = await fetch('/api/scenes/segment', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
@@ -3220,6 +3425,12 @@ async function loadScenesProgress() {
   if (!data || state.view !== 'scenesview' || ($('svBookSel')?.value || $('book')?.value) !== id) return;
   if (!dataChanged('scenes-progress:' + id, data)) return;
   if ($('svBar')) $('svBar').querySelector('i').style.width = data.percent + '%';
+  if (!data.running && data.job?.bookId === id && data.job?.phase === 'failed') {
+    $('svMeta').textContent = data.job.error || '场景切分失败，请检查模型输出后重试';
+    window.__svRunning = false;
+    stopPoll('scenes-progress');
+    return;
+  }
   if (data.phase && data.phase.phase === 'refine') {
     $('svMeta').textContent = '100%（已切分 ' + data.done + '/' + data.total + ' 句）· 正在细化切分（模型重新切分超长或过短场景）…';
     if ($('svBar')) $('svBar').querySelector('i').style.width = '100%';
@@ -3229,7 +3440,7 @@ async function loadScenesProgress() {
     ? data.percent + '%（已切分 ' + data.done + '/' + data.total + ' 句，章 ' + data.chaptersDone + '/' + data.chaptersTotal + '）'
     : (data.percent === 100 ? '切分完成：' : '切分进度：') + data.percent + '%（' + data.done + '/' + data.total + ' 句）';
   window.__svRunning = Boolean(data.running);
-  if (!data.running && data.percent === 100) { stopPoll('scenes-progress'); await loadScenesView(); }
+  if (!data.running) { stopPoll('scenes-progress'); if (data.percent === 100) await loadScenesView(); }
 }
 
 async function loadScenesView() {
@@ -3318,13 +3529,104 @@ function syncLocalBook(selId) {
   sel.dispatchEvent(new Event('change'));
 }
 
+
+const TAB_TREE = [
+  { view: 'prompts', label: 'Prompt 控制台' },
+  { view: 'pipeline', label: '0. 工作流水线' },
+  { view: 'clean', label: '1. 小说清洗' },
+  { view: 'number', label: '2. 内容编号' },
+  { view: 'scenesview', label: '3. 场景切分' },
+  { view: 'characters', label: '4. 生成角色' },
+  {
+    view: 'scenedetail', label: '5. 场景详述',
+    children: [
+      { view: 'scenedetail', label: '5. 场景详述' },
+      { view: 'correct', label: '5.1 角色纠错' },
+      { view: 'link', label: '5.2 人称关联' },
+      { view: 'relink', label: '5.3 关系重构' },
+    ],
+  },
+  {
+    view: 'reconcile', label: '6. 角色重构',
+    children: [
+      { view: 'cardboard', label: '6.1 角色人物卡' },
+      {
+        view: 'dialog', label: '6.2 人物语言',
+        children: [
+          { view: 'dialog', label: '6.2 人物语言' },
+          { view: 'dirty', label: '6.2.1 淫言浪语' },
+        ],
+      },
+      { view: 'appear', label: '6.3 角色外观' },
+      { view: 'erotic', label: '6.4 角色色情描写' },
+    ],
+  },
+];
+
+const viewIn = (node, view) => node.view === view || (node.children || []).some((c) => viewIn(c, view));
+
+function navButton(node, view, level) {
+  const active = node.view === view || (node.children || []).some((c) => viewIn(c, view));
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'viewtab' + (node.view === view ? ' active' : '') + (active && node.view !== view ? ' active-parent' : '');
+  btn.textContent = node.label;
+  if (level === 3) btn.classList.add('viewtab-l3');
+  btn.onclick = () => switchView(node.view);
+  return btn;
+}
+
+function renderNav(view) {
+  const l1 = document.getElementById('navL1');
+  const l2 = document.getElementById('navL2');
+  const l3 = document.getElementById('navL3');
+  if (!l1 || !l2 || !l3) return;
+  l1.innerHTML = '';
+  l2.innerHTML = '';
+  l3.innerHTML = '';
+  let top = null;
+  let mid = null;
+  for (const node of TAB_TREE) {
+    l1.appendChild(navButton(node, view, 1));
+    if (viewIn(node, view)) top = node;
+  }
+  if (top && top.children) {
+    l2.hidden = false;
+    for (const child of top.children) {
+      l2.appendChild(navButton(child, view, 2));
+      if (viewIn(child, view)) mid = child;
+    }
+  } else {
+    l2.hidden = true;
+  }
+  if (mid && mid.children) {
+    l3.hidden = false;
+    for (const child of mid.children) l3.appendChild(navButton(child, view, 3));
+  } else {
+    l3.hidden = true;
+  }
+}
+
+
+// 启动兜底：即使没有走 switchView，也把导航渲染出来
+function bootNav() {
+  const l1 = document.getElementById('navL1');
+  if (!l1) return;
+  if (!l1.children.length) {
+    const view = sessionStorage.getItem('corpus.view') || 'pipeline';
+    try { renderNav(view); } catch (e) { console.error('导航渲染失败', e); }
+  }
+}
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', bootNav);
+else bootNav();
+
 function switchView(view) {
   if (view === 'scenes' || view === 'cards') view = 'pipeline';
   for (const key of ['scenes-progress', 'scenes-list', 'sd-progress', 'sd-list', 'characters', 'pipeline']) stopPoll(key);
   refreshBookSelects().then(() => syncBookEverywhere($('book')?.value));
   state.view = view;
   sessionStorage.setItem('corpus.view', view);
-  document.querySelectorAll('.viewtab').forEach((tab) => tab.classList.toggle('active', tab.dataset.view === view));
+  if (typeof renderNav === 'function') renderNav(view);
   if (typeof loadTabConfig === 'function') loadTabConfig(view);
   const isTable = ['cardboard','dialog','dirty','appear','erotic'].includes(view);
   if ($('tblVersionBar')) $('tblVersionBar').hidden = !isTable;
@@ -3371,7 +3673,7 @@ function switchView(view) {
   if (view === 'link') loadLinkScenes();
   if (view === 'correct') loadCorrectReport();
   if ($('pipelinePage')) $('pipelinePage').hidden = view !== 'pipeline';
-  if (view === 'pipeline') { loadWorkflow(); startPoll('workflow', loadWorkflow, 5000); }
+  if (view === 'pipeline') { loadWorkflow(); if (typeof loadIntegrity === 'function') loadIntegrity(); startPoll('workflow', loadWorkflow, 5000); }
   if (view === 'reconcile') { loadReconcileList(); startPoll('reconcile-list', loadReconcileList, 6000); }
   if (view === 'scenedetail') {
     // sdBook 跟随全局：进入本页时强制对齐，避免用错书生成
@@ -3395,7 +3697,7 @@ function switchView(view) {
   }
   if (view === 'cards') renderCards($('cardSearch')?.value.trim() || '');
     else if (view === 'pipeline') { startPoll('workflow', loadWorkflow, 5000); }
-  else if (view !== 'number') renderList();
+  else if (view !== 'number' && state.book) renderList();
 }
 
 const CARD_FIELDS = [
@@ -3976,6 +4278,13 @@ async function boot() {
     }
   };
 
+  // 导航高亮与内容区必须一起恢复，不能只允许少数标签页恢复。
+  const availableViews = new Set();
+  const collectViews = (nodes) => { for (const node of nodes) { availableViews.add(node.view); if (node.children) collectViews(node.children); } };
+  collectViews(TAB_TREE);
+  const savedView = sessionStorage.getItem('corpus.view');
+  switchView(availableViews.has(savedView) ? savedView : 'pipeline');
+
   if (!books.length) {
     $('list').innerHTML = '<div class="empty">还没有语料。<br>点右上角「＋ 导入新书」选一个 txt / md 文件。</div>';
     return;
@@ -3985,9 +4294,6 @@ async function boot() {
   const target = books.find((book) => book.id === saved) || books[0];
   select.value = target.id;
   await loadBook(target.id);
-  const savedView = sessionStorage.getItem('corpus.view');
-  if (!savedView || savedView === 'scenes' || savedView === 'cards') switchView('pipeline');
-  if (['scenesview', 'scenedetail', 'characters', 'pipeline'].includes(savedView)) switchView(savedView);
 }
 
 /* ------------------------------ 导入与进度 ------------------------------ */
@@ -4072,7 +4378,7 @@ function setupImport() {
 
   startBtn.onclick = async () => {
     if (!pendingFile) return;
-    const text = await pendingFile.text();
+    const text = /\.json$/i.test(pendingFile.name) ? await pendingFile.text() : decodeNovel(new Uint8Array(await pendingFile.arrayBuffer())).text;
     const model = $('importModel').value;
     const hybrid = $('importHybrid').checked;
     startBtn.disabled = true;

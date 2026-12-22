@@ -1,6 +1,6 @@
 {
   "name": "corpus-kit",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "private": false,
   "type": "module",
   "description": "把中文长篇小说拆成结构化语料：场景、人物、关系、性格、语言、身体与衣着档案（本地模型驱动）",
@@ -13,6 +13,10 @@
     "status": "node cli.mjs status",
     "build": "node cli.mjs build",
     "serve": "node app.mjs --root work --port 4173",
+    "clean-number": "node tools/clean-number/server.mjs",
+    "frontend": "node ui/frontend-server.mjs",
+    "backend": "node app.mjs --root work --port 4173 --no-open",
+    "test": "node --test test/*.test.mjs",
     "release": "node tools/package-release.mjs"
   },
   "engines": {

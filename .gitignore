@@ -1,0 +1,16 @@
+# Local library and runtime state
+work/*
+!work/.config/
+work/.config/last-clean.json
+work/.config/model-overrides.json
+work/.config/prompt-overrides.json
+work/.config/prompt-templates.json
+work/.config/*.bak-*
+console-log*.jsonl
+out/
+node_modules/
+config.gateway.json
+config.ollama.json
+*.db
+*.db-shm
+*.db-wal

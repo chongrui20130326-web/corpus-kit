@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小说清洗与内容编号</title>
+<style>
+  body{font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f6f7fb;color:#233}
+  main{max-width:1100px;margin:24px auto;padding:0 18px}h1{font-size:24px;margin:0 0 18px}
+  section{background:white;border:1px solid #e1e5ef;border-radius:12px;padding:20px;margin-bottom:16px}
+  .row{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:10px 0}input,button,textarea{font:inherit}
+  input[type=text]{min-width:240px;padding:7px;border:1px solid #ccd3df;border-radius:7px}button{padding:8px 16px;border:0;border-radius:7px;background:#375bd2;color:white;cursor:pointer}button:disabled{opacity:.5}
+  textarea{box-sizing:border-box;width:100%;height:180px;border:1px solid #ccd3df;border-radius:7px;padding:10px}
+  pre{white-space:pre-wrap;overflow:auto;max-height:280px;background:#f8f9fc;padding:12px;border-radius:8px}
+</style>
+<main>
+  <h1>小说清洗与内容编号</h1>
+  <section>
+    <div class="row"><input id="file" type="file" accept=".txt,.md"><label>书名 <input id="title" type="text"></label><label><input id="ai" type="checkbox">正文模型复核</label><span>书名、目录自动由模型识别</span></div>
+    <textarea id="source" placeholder="选择文件或粘贴小说正文"></textarea>
+    <div class="row"><button id="clean">清洗</button><button id="number" disabled>内容编号</button><button id="import" disabled>导入书库</button><span id="status">就绪</span></div>
+  </section>
+  <section><h2>清洗结果</h2><pre id="result">—</pre></section>
+  <section><h2>编号概况</h2><pre id="overview">—</pre></section>
+</main>
+<script type="module">
+  import { decodeNovel } from '/novel-encoding.js';
+  const $=id=>document.getElementById(id);let cleanDoc=null;let numbered='';let titleEdited=false;
+  $('title').oninput=()=>{titleEdited=true};
+  $('file').onchange=async()=>{const f=$('file').files[0];if(f){cleanDoc=null;numbered='';titleEdited=false;$('number').disabled=true;$('import').disabled=true;$('result').textContent='—';$('overview').textContent='—';const decoded=decodeNovel(new Uint8Array(await f.arrayBuffer()));$('source').value=decoded.text;$('title').value=f.name.replace(/\.[^.]+$/,'');$('status').textContent='已选择：'+f.name+' · '+decoded.encodingLabel}};
+  async function post(url,body){const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const data=await r.json();if(!data.ok)throw Error(data.error||'请求失败');return data}
+  $('clean').onclick=async()=>{try{$('status').textContent='正在识别书名与章节…';const data=await post('/api/clean/run',{name:($('title').value||'未命名')+'.txt',content:$('source').value,bookName:titleEdited?$('title').value:'',ai:$('ai').checked});cleanDoc=data.cleanDoc;if(!titleEdited)$('title').value=data.bookName;$('result').textContent=data.structuredText;$('number').disabled=false;$('status').textContent='清洗完成'}catch(e){$('status').textContent=e.message}};
+  $('number').onclick=async()=>{try{$('status').textContent='编号中…';const data=await post('/api/number/run',{name:($('title').value||'未命名')+'.txt',cleanDoc});numbered=data.numbered;$('overview').textContent='章 '+data.chapters+' · 段 '+data.paragraphs+' · 句 '+data.sentences+'\n覆盖率 '+(data.coverage?.ratio??'—')+'\n'+(data.warnings||[]).join('\n');$('import').disabled=false;$('status').textContent='编号完成'}catch(e){$('status').textContent=e.message}};
+  $('import').onclick=async()=>{try{const data=await post('/api/number/import',{numbered,title:$('title').value});$('status').textContent='已导入：'+data.work}catch(e){$('status').textContent=e.message}};
+</script>
+</html>

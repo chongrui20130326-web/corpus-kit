@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { createPromptRegistry } from '../services/prompt-console/registry.mjs';
 
 /**
  * 可编辑提示词模板（界面可直接修改）
@@ -382,6 +383,12 @@ export function saveTemplate(view, text) {
 }
 
 export function getTemplate(view) {
+  const registry = createPromptRegistry({ root: process.env.CORPUS_ROOT || 'work' });
+  if (registry.get(view)) return registry.read(view);
+  const child = registry.list().filter((item) => item.parentId === view).sort((a, b) => a.order - b.order)[0];
+  if (child) return registry.read(child.id);
+  const featurePrompt = registry.resolve(view);
+  if (featurePrompt) return featurePrompt;
   return loadTemplates()[view] || TEMPLATES[view] || '';
 }
 
@@ -399,20 +406,22 @@ export const EXTRA_TEMPLATES = {
 正文句子、对话、人名、地址不要选；章号取标题里的数字，没写数字按上一章+1。
 
 {{补充要求}}`,
-  segment: `你是小说场景切分器。把本章按情节转折切成若干场景，只输出切分句子号，不要改写原文。
-
-切分原则：
-· 同一时间、同一地点、同一组人物的一段连续叙述算一个场景
-· 转折信号：换地点、换时间、换视角、出现新冲突或新人物
-· 每个场景要有完整的一段戏，从进入到收尾，不要切在半句或对话中间
-· 优先在「换段、换说话人、场景转场」处断开，不要在动作进行中切
-· 每一批输入必须至少给出一个切点，不要返回空数组
-
-{{补充要求}}`,
+  segment: fs.readFileSync(new URL('../prompts/scene-segment.prompt', import.meta.url), 'utf8'),
 };
 Object.assign(TEMPLATES, EXTRA_TEMPLATES);
+TEMPLATES.clean = fs.readFileSync(new URL('../prompts/clean-chapters.prompt', import.meta.url), 'utf8');
+TEMPLATES.cleanSupplementary = fs.readFileSync(new URL('../prompts/clean-supplementary.prompt', import.meta.url), 'utf8');
+TEMPLATES.cleanChapterReview = fs.readFileSync(new URL('../prompts/clean-chapter-review.prompt', import.meta.url), 'utf8');
+TEMPLATES.cleanStructureStrategy = fs.readFileSync(new URL('../prompts/clean-structure-strategy.prompt', import.meta.url), 'utf8');
+TEMPLATES.cleanStructureReview = fs.readFileSync(new URL('../prompts/clean-structure-review.prompt', import.meta.url), 'utf8');
+TEMPLATES.cleanStructureConfirm = fs.readFileSync(new URL('../prompts/clean-structure-confirm.prompt', import.meta.url), 'utf8');
+TEMPLATES.cleanStructureRepair = fs.readFileSync(new URL('../prompts/clean-structure-repair.prompt', import.meta.url), 'utf8');
 
 export const PROMPT_META = {
+  cleanStructureStrategy: { title:'小说清洗 · 目录结构策略',group:'1. 小说清洗',tab:'clean',order:4,note:'按原文结构选择标题家族，不按书名分支' },
+  cleanStructureReview: { title:'小说清洗 · 结构目录复核',group:'1. 小说清洗',tab:'clean',order:5,note:'紧凑分批核对全部标题，复杂文本仍走语义策略' },
+  cleanStructureConfirm: { title:'小说清洗 · 剔除确认',group:'1. 小说清洗',tab:'clean',order:6,note:'单独确认被建议剔除的标题，避免模型误删真实章节' },
+  cleanStructureRepair: { title:'小说清洗 · 粘连标题边界',group:'1. 小说清洗',tab:'clean',order:7,note:'从原文精确截取粘在同一行的父章和小节标题' },
   scenedetail: { title: '场景详述（整体）', group: '5. 场景详述', tab: 'scenedetail', placeholders: ['人物表', '关系表', '补充要求', '原文'], order: 0, note: '参考版：分步执行时不直接调用' },
   scenedetailPeople: { title: '场景详述 · 出场人物', group: '5. 场景详述', tab: 'scenedetail', placeholders: ['人物表', '关系表', '补充要求', '原文'], order: 1, note: '每个 30 句块调用一次' },
   scenedetailRelations: { title: '场景详述 · 人物关系', group: '5. 场景详述', tab: 'scenedetail', placeholders: ['人物表', '关系表', '本场人物', '补充要求', '原文'], order: 2, note: '每个 30 句块调用一次，紧接人物之后' },

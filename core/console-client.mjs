@@ -3,10 +3,9 @@
 // 会中断长生成，本地模型生成大 JSON 经常超过 5 分钟。
 import http from 'node:http';
 
-const CONSOLE_URL = process.env.CONSOLE_URL || 'http://127.0.0.1:4173';
-const parsed = new URL(CONSOLE_URL);
 
 function requestJson(method, pathName, payload) {
+  const parsed = new URL(process.env.CONSOLE_URL || 'http://127.0.0.1:4173');
   return new Promise((resolve, reject) => {
     const data = JSON.stringify(payload || {});
     const req = http.request({
@@ -32,12 +31,12 @@ function requestJson(method, pathName, payload) {
   });
 }
 
-export async function chatViaConsole({ prompt, system = '', source = 'unknown', maxTokens = 0, json = true, temperature = 0.1, timeoutMs = 3600000, model = '', reasoningEffort = '', cachePrompt = false, runId = '', maxOutputTokens = 0 }) {
+export async function chatViaConsole({ prompt, system = '', source = 'unknown', maxTokens = 0, json = true, temperature = 0.1, timeoutMs = 3600000, model = '', reasoningEffort = '', cachePrompt = false, runId = '', maxOutputTokens = 0, maxAttempts = 80 }) {
   let lastError = '';
-  for (let attempt = 0; attempt < 80; attempt += 1) {
+  for (let attempt = 0; attempt < Math.max(1,Number(maxAttempts)||1); attempt += 1) {
     let res;
     try {
-      res = await requestJson('POST', '/api/console/chat', { prompt, system, source, maxTokens, json, temperature, timeoutMs, cachePrompt, runId, ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(model ? { model } : {}) });
+      res = await requestJson('POST', '/api/console/chat', { prompt, system, source, maxTokens, json, temperature, timeoutMs, reasoningEffort, cachePrompt, runId, ...(maxOutputTokens ? { maxOutputTokens } : {}), ...(model ? { model } : {}) });
     } catch (error) {
       lastError = '连接控制台失败：' + error.message;
       await new Promise((r) => setTimeout(r, 5000));

@@ -1,6 +1,7 @@
 import { writeJsonAtomic } from '../core/atomic-json.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
+import { chatViaConsole, parseJsonLoose } from '../core/console-client.mjs';
 
 /**
  * 生成角色（增量版）
@@ -37,22 +38,8 @@ doc.mentions = doc.mentions || [];
 const done = new Set(doc.doneScenes);
 
 async function chat(prompt, maxTokens = 1600) {
-  const response = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-    body: JSON.stringify({
-      model: MODEL, messages: [{ role: 'user', content: prompt }],
-      stream: false, max_tokens: maxTokens, temperature: 0.1,
-      reasoning_effort: 'none', response_format: { type: 'json_object' },
-    }),
-  });
-  if (!response.ok) return null;
-  const data = await response.json();
-  const raw = String(data.choices?.[0]?.message?.content || '');
-  try {
-    const body = raw.replace(/^```(?:json)?/i, '').replace(/```$/, '');
-    return JSON.parse(body.slice(body.indexOf('{'), body.lastIndexOf('}') + 1));
-  } catch { return null; }
+  const reply = await chatViaConsole({ prompt, model: MODEL, maxTokens, temperature: 0.1, source: 'build-characters' });
+  return reply.ok ? parseJsonLoose(reply.content) : null;
 }
 
 function save() {

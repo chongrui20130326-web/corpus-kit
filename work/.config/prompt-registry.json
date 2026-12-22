@@ -1,0 +1,60 @@
+{
+  "prompts": [
+    {
+      "id": "clean",
+      "feature": "clean",
+      "title": "通用小说书名与章节识别",
+      "parentId": "",
+      "order": 1,
+      "file": "clean.prompt"
+    },
+    {
+      "id": "cleanChapterReview",
+      "feature": "cleanChapterReview",
+      "title": "章节目录复核",
+      "parentId": "clean",
+      "order": 2,
+      "file": "cleanChapterReview.prompt"
+    },
+    {
+      "id": "cleanSupplementary",
+      "feature": "cleanSupplementary",
+      "title": "前言后记与附属篇目",
+      "parentId": "clean",
+      "order": 3,
+      "file": "cleanSupplementary.prompt"
+    },
+    {
+      "id": "cleanStructureStrategy",
+      "feature": "cleanStructureStrategy",
+      "title": "目录结构策略",
+      "parentId": "clean",
+      "order": 4,
+      "file": "cleanStructureStrategy.prompt"
+    },
+    {
+      "id": "cleanStructureReview",
+      "feature": "cleanStructureReview",
+      "title": "结构目录复核",
+      "parentId": "clean",
+      "order": 5,
+      "file": "cleanStructureReview.prompt"
+    },
+    {
+      "id": "cleanStructureConfirm",
+      "feature": "cleanStructureConfirm",
+      "title": "剔除确认",
+      "parentId": "clean",
+      "order": 6,
+      "file": "cleanStructureConfirm.prompt"
+    },
+    {
+      "id": "cleanStructureRepair",
+      "feature": "cleanStructureRepair",
+      "title": "粘连标题边界",
+      "parentId": "clean",
+      "order": 7,
+      "file": "cleanStructureRepair.prompt"
+    }
+  ]
+}

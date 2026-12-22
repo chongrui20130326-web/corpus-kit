@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>corpus-kit · 语料查看器</title>
-  <link rel="stylesheet" href="/style.css" />
+  <link rel="stylesheet" href="/style.css?v=20261114a" />
 </head>
 <body>
   <header class="topbar">
@@ -22,28 +22,14 @@
   </header>
 
   <nav class="viewtabs">
-    <button class="viewtab" data-view="prompts" type="button">Prompt 控制台</button>
-    <button class="viewtab" data-view="pipeline" type="button">0. 工作流水线</button>
-    <button class="viewtab" data-view="clean" type="button">1. 小说清洗</button>
-    <button class="viewtab" data-view="number" type="button">2. 内容编号</button>
-    <button class="viewtab" data-view="scenesview" type="button">3. 场景切分</button>
-    <button class="viewtab" data-view="characters" type="button">4. 生成角色</button>
-    <button class="viewtab" data-view="scenedetail" type="button">5. 场景详述</button>
-    <button class="viewtab" data-view="correct" type="button">5.1 角色纠错</button>
-    <button class="viewtab" data-view="link" type="button">5.2 人称关联</button>
-    <button class="viewtab" data-view="relink" type="button">5.3 关系重构</button>
-    <button class="viewtab" data-view="cardboard" type="button">6.1 角色人物卡</button>
-    <button class="viewtab" data-view="dialog" type="button">6.2 人物语言</button>
-    <button class="viewtab" data-view="dirty" type="button">6.2.1 淫言浪语</button>
-    <button class="viewtab" data-view="appear" type="button">6.3 角色外观</button>
-    <button class="viewtab" data-view="erotic" type="button">6.4 角色色情描写</button>
-    <button class="viewtab" data-view="reconcile" type="button">6. 角色重构</button>
-
+    <div class="nav-row" id="navL1"></div>
+    <div class="nav-row nav-sub" id="navL2" hidden></div>
+    <div class="nav-row nav-sub2" id="navL3" hidden></div>
   </nav>
 
   
 
-  <script type="module" src="/app.js"></script>
+  <script type="module" src="/app.js?v=20261115-corpus-strategies"></script>
 
   <div id="sessionModal" class="modal" hidden>
     <div class="modal-box session-box">
@@ -287,11 +273,25 @@
       <span class="rc-title">Prompt 控制台</span>
       <span id="pmStatus" class="ch-steplog">—</span>
       <span class="ch-meta">所有提示词都在这里集中管理；各功能运行时从这里取用</span>
+      <button id="pmAdd" class="ghost" type="button">新建 Prompt</button>
+      <button id="pmAddChild" class="ghost" type="button">新建子页</button>
+    </div>
+    <div id="pmCreatePanel" class="pm-create" hidden>
+      <label>ID <input id="pmNewId" type="text" placeholder="例如 scene-followup"></label>
+      <label>功能 <input id="pmNewFeature" type="text" placeholder="例如 scenedetail"></label>
+      <label>标题 <input id="pmNewTitle" type="text" placeholder="显示名称"></label>
+      <label>文件地址 <input id="pmNewPath" type="text" placeholder="留空时保存到 prompts/ID.prompt"></label>
+      <label>父页 ID <input id="pmNewParent" type="text" placeholder="可留空"></label>
+      <label>顺序 <input id="pmNewOrder" type="number" min="1" value="1"></label>
+      <textarea id="pmNewText" placeholder="Prompt 内容；可用 {{正文}} 和 {{上一步输出}}"></textarea>
+      <button id="pmCreate" class="primary" type="button">创建并注册</button>
+      <button id="pmCancel" class="ghost" type="button">取消</button>
     </div>
     <div class="pm-split">
       <aside class="pm-list" id="pmList"><div class="number-empty">加载中…</div></aside>
       <div class="pm-body">
         <div id="pmMeta" class="ch-meta"></div>
+        <div id="pmFile" class="ch-meta"></div>
         <textarea id="pmText" class="pm-text" spellcheck="false"></textarea>
           <pre id="pmPreview" class="pm-preview" hidden></pre>
         <div class="pm-actions">
@@ -299,6 +299,11 @@
           <button id="pmReset" class="ghost" type="button">恢复默认</button>
           <span id="pmHint" class="ch-meta"></span>
         </div>
+        <div class="pm-run">
+          <span>连续运行当前功能</span><input id="pmRunVars" type="text" placeholder='变量 JSON，例如 {"正文":"测试"}'>
+          <button id="pmRun" class="ghost" type="button">运行</button>
+        </div>
+        <pre id="pmRunResult" class="pm-preview" hidden></pre>
       </div>
     </div>
   </section>
@@ -380,7 +385,8 @@
       <button id="cleanPick" class="ghost" type="button">选择小说文件</button>
       <span id="cleanFileName" class="clean-file">未选择</span>
       <label class="clean-book">书名 <input id="cleanBookName" type="text" placeholder="用于统一成《书名》（第N章）" /></label>
-      <label class="clean-ai"><input id="cleanAi" type="checkbox" /> 模型复核</label>
+      <label class="clean-ai" title="书名和章节始终使用模型识别；勾选后额外复核正文合并与删除"><input id="cleanAi" type="checkbox" /> 正文模型复核</label>
+      <span class="ch-meta">书名、目录自动由模型识别</span>
       <span class="clean-spacer"></span>
       <button id="cleanRun" class="primary" type="button" disabled>开始清洗</button>
       <button id="cleanNumber" class="primary" type="button" disabled>保存并编号</button>
@@ -447,6 +453,7 @@
     </div>
     <div id="wfToast" class="wf-toast" hidden></div>
     <div id="wfNow" class="wf-now" hidden></div>
+    <div id="wfIntegrity" class="wf-integrity"></div>
     <div id="wfSteps" class="wf-steps"><div class="number-empty">加载中…</div></div>
 
     <div class="console-wrap">
@@ -487,7 +494,13 @@
     </div>
     <div class="cd-split">
       <aside class="cd-list" id="cdChars"><div class="number-empty">还没有人物卡</div></aside>
-      <div class="cd-body" id="cdBody"><div class="number-empty">左边选一个角色</div></div>
+      <div class="cd-body">
+        <div class="cd-tabs">
+          <button id="cdTabScene" class="ghost active" type="button">按场景形象</button>
+          <button id="cdTabSummary" class="ghost" type="button">形象汇总</button>
+        </div>
+        <div id="cdBody"><div class="number-empty">左边选一个角色</div></div>
+      </div>
     </div>
   </section>
 

@@ -22,6 +22,11 @@ import { resolvePrompt, resolveModel as resolveTabModel } from './core/tab-confi
 import { STRATA_MODELS, OLLAMA_FALLBACKS, API_MODELS, findModel, findApiModel, resolveModel, modelLabel } from './core/models.mjs';
 import { openReadDb, storageMode } from './core/db.mjs';
 import { writeJsonAtomic, withJsonLock } from './core/atomic-json.mjs';
+import { createModelConsole, setDefaultModelConsole } from './services/model-console/console.mjs';
+import { createPromptConsole } from './services/prompt-console/router.mjs';
+import { createCleanNumberTool } from './tools/clean-number/service.mjs';
+import { createCleanNumberRouter } from './tools/clean-number/router.mjs';
+import { createCleanNumberManager } from './tools/clean-number/manager.mjs';
 
 // 场景详述完整性判定：人物/情节/提要 至少要有内容
 function detailState(d) {
@@ -45,432 +50,10 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 const jobs = [];
 let running = null;
 const pipelineJobs = new Map();
-let cleanProcess = null;
-let cleanModel = '';
 // 跑完之后仍要能回看这次对话，所以留一份最后会话的引用。
 let lastSession = null;
 let lastSessionFile = '';
 let lastSessionJobId = '';
-
-/** 中文数字转阿拉伯数字（支持 一..九百九十九） */
-function cnNumber(text) {
-  const s = String(text || '').trim();
-  if (/^\d+$/.test(s)) return Number(s);
-  const digits = { 零: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
-  const units = { 十: 10, 百: 100, 千: 1000 };
-  let total = 0;
-  let section = 0;
-  let number = 0;
-  for (const ch of s) {
-    if (digits[ch] !== undefined) { number = digits[ch]; continue; }
-    if (units[ch]) {
-      const unit = units[ch];
-      section += (number || 1) * unit;
-      number = 0;
-      continue;
-    }
-    return null;
-  }
-  total = section + number;
-  return total > 0 ? total : null;
-}
-
-const CLEAN_REF_FILE = path.join('work', '.config', 'clean-reference.json');
-function readCleanReference() {
-  try { return fs.existsSync(CLEAN_REF_FILE) ? (JSON.parse(fs.readFileSync(CLEAN_REF_FILE, 'utf8')).reference || '') : ''; } catch { return ''; }
-}
-function saveCleanReference(reference) {
-  try {
-    fs.mkdirSync(path.dirname(CLEAN_REF_FILE), { recursive: true });
-    fs.writeFileSync(CLEAN_REF_FILE, JSON.stringify({ reference }, null, 1), 'utf8');
-  } catch { /* 忽略 */ }
-}
-
-/** 清洗后重新梳理全书：书名 + 目录 + 正文三段式（同时统一括号式章标题）。 */
-
-// 原文每章标题相同（例如都写「第3章」）时，按出现顺序重编号，保证目录不重复
-function renumberDuplicateHeadings(text) {
-  const lines = String(text || '').split('\n');
-  const idx = [];
-  const numbers = [];
-  lines.forEach((line, i) => {
-    const m = line.match(/^《(.+?)》（第([0-9]+)章）\s*(.*)$/);
-    if (m) {
-      idx.push({ i, book: m[1], title: (m[3] || '').trim() });
-      numbers.push(Number(m[2]));
-    }
-  });
-  if (idx.length < 2) return { text, changed: 0 };
-  const duplicated = new Set(numbers).size < numbers.length;
-  const sameTitle = new Set(idx.map((x) => x.title)).size === 1 && idx.some((x) => x.title);
-  if (!duplicated && !sameTitle) return { text, changed: 0 };
-
-  idx.forEach((item, k) => {
-    const num = k + 1;
-    lines[item.i] = '《' + item.book + '》（第' + num + '章）' + (item.title ? ' ' + item.title : '');
-  });
-  return { text: lines.join('\n'), changed: idx.length };
-}
-
-function buildStructuredBook(body, fallbackName = '') {
-  const lines = String(body || '').split('\n');
-  const chapters = [];
-  let book = '';
-
-  const outLines = [];
-  for (const line of lines) {
-    // 已统一的格式：《书名》（第N章）标题
-    const formatted = line.match(/^《(.+?)》（第([0-9]+)章）\s*(.*)$/);
-    if (formatted) {
-      if (!book) book = formatted[1].trim();
-      chapters.push({ number: Number(formatted[2]), title: (formatted[3] || '').trim(), line });
-      outLines.push(line);
-      continue;
-    }
-    // 括号式章标题：标题（一）/（二）/（一百八十）
-    const paren = line.trim().match(/^(.{1,20}?)[（(]([一二三四五六七八九十百千零两\d]{1,8})[）)]$/);
-    if (paren) {
-      const number = cnNumber(paren[2]);
-      if (number) {
-        if (!book) book = paren[1].trim();
-        const unified = `《${book}》（第${number}章）`;
-        chapters.push({ number, title: '', line: unified, from: line });
-        outLines.push(unified);
-        continue;
-      }
-    }
-    outLines.push(line);
-  }
-
-  const bookName = book || fallbackName || '未命名';
-  const toc = chapters.map((item) => `第${item.number}章 ${item.title || '（无标题）'}`).join('\n');
-  const structured = [
-    `书名《${bookName}》`,
-    '',
-    `共 ${chapters.length} 章`,
-    '',
-    '清洗后目录：',
-    toc || '（没有识别到章节）',
-    '',
-    '清洗正文：',
-    '',
-    outLines.join('\n'),
-  ].join('\n');
-
-  return { structured, bookName, chapterCount: chapters.length, chapters };
-}
-
-/** 收集疑似章标题的候选行（短行、无句末标点）。 */
-function chapterCandidates(text, limit = 500) {
-  const lines = String(text || '').split('\n');
-  const NUMBERED = /^(第[一二三四五六七八九十百千零两\d]{1,8}[章节回]|.{0,26}[（(](?:续|之|外|番外|第)?\s*[一二三四五六七八九十百千零两\d]{1,8}[）)](\s*(?:[（(]\s*续\s*[一二三四五六七八九十百千零两\d]{1,8}\s*[）)]|续\s*[（(]\s*[一二三四五六七八九十百千零两\d]{1,8}\s*[）)]))?)/;
-  const numbered = [];
-  const others = [];
-  const seen = new Set();
-  for (const line of lines) {
-    const t = line.trim();
-    if (!t || t.length > 40 || seen.has(t)) continue;
-    if (/[。！？!?；;]$/.test(t)) continue;
-    seen.add(t);
-    if (NUMBERED.test(t)) numbered.push(t);
-    else if (others.length < 80) others.push(t);
-  }
-  return [...numbered, ...others].slice(0, limit);
-}
-
-
-/** 从一行标题里解析章号：第N章 / 第N节 / 第N回 / 标题（一） */
-function isXuSeries(line) {
-  return /[（(]\s*续\s*[一二三四五六七八九十百千零两\d]{1,8}/.test(String(line || ""));
-}
-
-function xuSuffix(line) {
-  const s = String(line || '').trim();
-  const m = s.match(/[（(]\s*续\s*([一二三四五六七八九十百千零两\d]{1,8})\s*[）)]\s*$/) || s.match(/续\s*[（(]\s*([一二三四五六七八九十百千零两\d]{1,8})\s*[）)]\s*$/);
-  if (!m) return null;
-  const n = cnNumber(m[1]);
-  return n ? { n, text: '续' + n } : null;
-}
-
-function numberFromLine(line) {
-  let text = String(line || '').trim();
-  const suffix = xuSuffix(text);
-  if (suffix) {
-    text = text.replace(/[（(]\s*续\s*[一二三四五六七八九十百千零两\d]{1,8}\s*[）)]\s*$/, '').trim();
-    text = text.replace(/续\s*[（(]\s*[一二三四五六七八九十百千零两\d]{1,8}\s*[）)]\s*$/, '').trim();
-  }
-  const zhang = text.match(/^第([一二三四五六七八九十百千零两\d]{1,8})[章节回]/);
-  if (zhang) { const n = cnNumber(zhang[1]); if (n) return n; }
-  // 形如「《书名》（第3章）」，章号在括号里且带「章」字
-  const inParen = text.match(/[（(]\s*第?\s*([一二三四五六七八九十百千零两\d]{1,8})\s*[章节回]\s*[）)]/);
-  if (inParen) {
-    const n = cnNumber(inParen[1]);
-    if (n) return n;
-  }
-  const paren = text.match(/[（(](续|之|外|番外|第)?\s*([一二三四五六七八九十百千零两\d]{1,8})(?:[）)]|[、,，.：:\s][^）)]*[）)])\s*$/);
-  if (paren) { const n = cnNumber(paren[2]); if (n) return paren[1] === '续' ? 1000 + n : n; }
-  return null;
-}
-
-/** 让模型判断哪些行是章节标题：分块送短行，返回 { line, number }。不再用正则预筛。 */
-async function pickChapterRows(text, model) {
-  const lines = String(text || '').split('\n');
-  const rows = [];
-  for (let i = 0; i < lines.length; i += 1) {
-    const raw = lines[i].trim();
-    if (!raw || raw.length > 40) continue;
-    if (/[。！？!?；;]$/.test(raw)) continue;
-    rows.push({ index: i, line: raw });
-  }
-  if (!rows.length) return { rows: [] };
-
-  const CHUNK = 60;
-  const picked = [];
-  let lastNumber = 0;
-
-  for (let start = 0; start < rows.length; start += CHUNK) {
-    const part = rows.slice(start, start + CHUNK);
-    const prompt = [
-      (await import('./core/prompt-templates.mjs')).getTemplate('clean'),
-      '下面是小说正文里的短行，每行前面是行号。',
-      '请判断哪些行是「章节标题」，并按顺序给出章号。',
-      '注意：',
-      '· 章节标题通常是「第N章 xxx」「第N回 ...」「标题（一）」「Chapter N」等，也可能是没有编号的独立短标题',
-      '· 正文句子、对话、人名、地址、时间不要选',
-      '· 章号取标题里写明的数字；标题没写数字就用上一个章号 + 1',
-      '· 同一本书的章节标题格式通常一致：找到一种格式后，把全文里同格式的行全部选出',
-      '· 宁可多选也不要漏选：漏掉一章比多选一行更糟',
-      '· 每条都要给出章号；章号按标题里的数字，没写数字就按出现顺序递增',
-      '· 章节标题可能有多种写法：可能是《书名》（第xx章），也可能是「第69章」「69.」「【第N章】」等；不要只看一种格式',
-      '',
-      (readCleanReference() ? ('【用户提供的章节标题参考】\n' + readCleanReference() + '\n请严格按这个格式，把全文里同格式的行都找出来。') : ''),
-      '【上一块最后章号】' + lastNumber,
-      '',
-      '【短行】',
-      part.map((r) => r.index + ' | ' + r.line).join('\n'),
-      '',
-      '只返回 JSON：{"rows":[{"行号":12,"章号":1}]}',
-      resolvePrompt('clean') ? ('【补充要求】' + resolvePrompt('clean')) : '',
-    ].join('\n');
-
-    try {
-      const response = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-        body: JSON.stringify({
-          model: model || resolveTabModel('clean', 'qwen3.5:9b-uncensored-q8_0_64K', process.env.CLEAN_MODEL),
-          messages: [{ role: 'user', content: prompt }],
-          stream: false, max_tokens: 2000, temperature: 0.1,
-          reasoning_effort: 'none', response_format: { type: 'json_object' },
-        }),
-      });
-      if (!response.ok) continue;
-      const data = await response.json();
-      const raw = String(data.choices?.[0]?.message?.content || '');
-      const json = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
-      const parsed = JSON.parse(json);
-      for (const item of Array.isArray(parsed.rows) ? parsed.rows : []) {
-        const idx = Number(item['行号'] ?? item.index);
-        const n = Number(item['章号'] ?? item.number);
-        const row = rows.find((r) => r.index === idx);
-        if (!row) continue;
-        const number = Number.isFinite(n) && n > 0 ? n : lastNumber + 1;
-        if (picked.some((x) => x.line === row.line)) continue;
-        picked.push({ line: row.line, number });
-        lastNumber = Math.max(lastNumber, number);
-      }
-    } catch { /* 跳过该块 */ }
-  }
-
-  const ref = readCleanReference();
-  const tpl = titleTemplate(ref);
-  // templateFallback：模型漏掉的同格式标题用参考格式补齐
-  if (tpl) {
-    for (const row of rows) {
-      if (picked.some((x) => x.line === row.line)) continue;
-      if (!tpl.test(row.line)) continue;
-      const m = row.line.match(tpl);
-      const n = m ? cnNumber(m[1]) : null;
-      picked.push({ line: row.line, number: n || lastNumber + 1 });
-      if (n) lastNumber = Math.max(lastNumber, n);
-    }
-    picked.sort((a, b) => rows.findIndex((r) => r.line === a.line) - rows.findIndex((r) => r.line === b.line));
-  }
-
-  return { rows: picked };
-}
-
-/** 从参考标题推导格式：把数字段替换成捕获组，用于补充模型漏掉的标题 */
-function titleTemplate(reference) {
-  const first = String(reference || '').split('\n').map((s) => s.trim()).filter(Boolean)[0];
-  if (!first) return null;
-  let escaped = first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  escaped = escaped.replace(/《[^》]*》/g, '《.*》');
-  escaped = escaped.replace(/[0-9０-９]+/g, '([0-9０-９]+)');
-  escaped = escaped.replace(/[一二三四五六七八九十百千零两]+/g, '([一二三四五六七八九十百千零两]+)');
-  try { return new RegExp('^' + escaped + '$'); } catch { return null; }
-}
-
-function normTitle(value) {
-  return String(value || '')
-    .replace(/[《》「」『』（）()\s:：·、,，.。!！?？]/g, '')
-    .trim();
-}
-
-function unifiedTocTitle(raw, bookName) {
-  let text = String(raw || "").trim();
-  // 括号里的序号统一成阿拉伯数字：（九十三）→（93）、（续16）保留
-  text = text.replace(/[（(](?:续|之|外|番外)?\s*([一二三四五六七八九十百千零两\d]{1,8})([、,，.：:\s][^）)]*)?[）)]/g, (whole, digits, tail) => {
-    const n = cnNumber(digits);
-    if (!n) return whole;
-    const keepXu = /[（(]\s*(续|之|外|番外)/.test(whole);
-    return "（" + (keepXu ? "续" : "") + n + (tail || "") + "）";
-  });
-  text = text.replace(/^第[一二三四五六七八九十百千零两\d]{1,8}[章节回][:：\s]*/, "");
-  return text.replace(/\s+/g, " ").trim();
-}
-
-async function buildStructuredBookAsync(body, fallbackName, model) {
-  const text = String(body || '');
-  const lines = text.split('\n');
-  const bookName = String(fallbackName || '').trim() || '未命名';
-
-  const { rows: picked } = await pickChapterRows(text, model);
-
-  // 参考格式补全：把与参考标题同格式的行补进章节列表
-  {
-    const ref = readCleanReference();
-    const tpl = titleTemplate(ref);
-    if (tpl) {
-      let lastNo = picked.reduce((m, x) => Math.max(m, Number(x.number) || 0), 0);
-      for (const line of lines) {
-        const s = line.trim();
-        if (!s || s.length > 60) continue;
-        if (picked.some((x) => x.line === s)) continue;
-        if (!tpl.test(s)) continue;
-        const m = s.match(tpl);
-        const n = m ? cnNumber(m[1]) : null;
-        picked.push({ line: s, number: n || lastNo + 1 });
-        if (n) lastNo = Math.max(lastNo, n);
-      }
-    }
-  }
-
-  const chapters = [];
-  let lastNumber = 0;
-  for (const item of picked) {
-    const line = item.line;
-    const number = item.number;
-    if (chapters.some((c) => c.number === number)) continue;   // 重复章号只留第一条
-    chapters.push({ number, title: line, raw: line });
-    lastNumber = Math.max(lastNumber, number);
-  }
-
-  const warnings = [];
-  const numbers = chapters.map((c) => c.number).filter((n) => n < 1000).sort((a, b) => a - b);
-  for (let i = 1; i < numbers.length; i += 1) {
-    if (numbers[i] !== numbers[i - 1] + 1) warnings.push('缺第' + (numbers[i - 1] + 1) + '章（第' + numbers[i - 1] + '章 → 第' + numbers[i] + '章）');
-  }
-  if (numbers.length && numbers[0] !== 1) warnings.push('开头不是第1章（从第' + numbers[0] + '章开始）');
-  const dupCount = picked.length - chapters.length;
-  if (dupCount > 0) warnings.push('有 ' + dupCount + ' 行章号重复，已跳过');
-
-  // 补录裸章号行：形如「第69章」这种没有书名的标题，也要纳入章节并统一格式
-  {
-    for (const line of lines) {
-      const s = line.trim();
-      if (!s || s.length > 20) continue;
-      if (chapters.some((c) => c.raw === s)) continue;
-      const m = s.match(/^第([0-9一二三四五六七八九十百千零两]{1,8})[章回](\s+.+)?$/);
-      if (!m) continue;
-      const n = cnNumber(m[1]);
-      if (!n) continue;
-      if (chapters.some((c) => c.number === n)) continue;
-      chapters.push({ number: n, title: (m[2] || '').trim(), raw: s });
-    }
-  }
-
-  // 统一标题：书名 + 章号 + 原标题（去掉书名与编号残留）
-  const rawSet = new Map(chapters.map((c) => [c.raw, c]));
-  const outLines = lines.map((line) => {
-    const hit = rawSet.get(line.trim());
-    if (hit && /[。！？!?]/.test(hit.raw)) return line;   // 标题行混了正文，保持原样
-    if (!hit) return line;
-    let title = '';
-    const inner = hit.raw.match(/[（(][一二三四五六七八九十百千零两\d]{1,8}[、,，.：:\s]+([^）)]{1,40})[）)]\s*$/);
-    if (inner) title = inner[1].trim();
-    else {
-      const zhangTitle = hit.raw.match(/^第[一二三四五六七八九十百千零两\d]{1,8}[章节回][:：\s]+(.+)$/);
-      if (zhangTitle) title = zhangTitle[1].trim();
-    }
-    if (normTitle(title) === normTitle(bookName) || !normTitle(title)) title = '';
-    const suffix = xuSuffix(hit.raw);
-    const label = hit.number >= 1000 ? ('续' + (hit.number - 1000)) : ('第' + hit.number + '章' + (suffix ? ' ' + suffix.text : ''));
-    const heading = `《${bookName}》（${label}）${title ? ' ' + title : ''}`;
-    hit.heading = heading;
-    return heading;
-  });
-
-  // 原文标题重复（如每章都写「第3章」）时，按出现顺序重编号，避免目录一串相同标题
-  {
-    const numbers = chapters.map((c) => Number(c.number));
-    const duplicated = new Set(numbers).size < numbers.length;
-    const titles = chapters.map((c) => normTitle(c.titleText || ''));
-    const sameTitle = titles.length > 1 && new Set(titles).size === 1;
-    if (duplicated || sameTitle) {
-      chapters.forEach((c, i) => {
-        c.number = i + 1;
-        const label = '第' + c.number + '章';
-        const keepTitle = c.titleText && normTitle(c.titleText) !== normTitle(bookName) && normTitle(c.titleText) !== '第' + (i + 1) + '章';
-        c.heading = '《' + bookName + '》（' + label + '）' + (keepTitle ? ' ' + c.titleText : '');
-      });
-      console.log('标题重复，已按顺序重编号：' + chapters.length + ' 章');
-    }
-  }
-
-  // 自检：正文里像章节标题却没被纳入的行
-  {
-    const chapterRaws = new Set(chapters.map((c) => c.raw));
-    const leftovers = lines
-      .map((l) => l.trim())
-      .filter((s) => s && s.length <= 30 && /^(第[0-9一二三四五六七八九十百千零两]{1,8}[章回]|[《【].{0,20}第[0-9一二三四五六七八九十百千零两]{1,8}[章回][》】].*)$/.test(s))
-      .filter((s) => !chapterRaws.has(s));
-    if (leftovers.length) warnings.push('有 ' + leftovers.length + ' 行像章节标题但未纳入章节：' + leftovers.slice(0, 5).join(' / '));
-  }
-
-  const sorted = chapters.slice().sort((a, b) => (a.number >= 1000 ? 1e9 + a.number : a.number) - (b.number >= 1000 ? 1e9 + b.number : b.number));
-  const tocLines = [];
-  let prev = (sorted[0]?.number || 1) - 1;
-  let xuStarted = false;
-  for (const c of sorted) {
-    if (c.number >= 1000) {
-      if (!xuStarted) { tocLines.push(''); tocLines.push('续篇：'); xuStarted = true; }
-      tocLines.push(c.heading || ('续' + (c.number - 1000)));
-      continue;
-    }
-    if (prev < 1000) for (let n = prev + 1; n < c.number; n += 1) tocLines.push('（缺第' + n + '章）');
-    tocLines.push(c.heading || ('第' + c.number + '章'));
-    prev = c.number;
-  }
-  const toc = tocLines.join('\n');
-
-  const structured = [
-    `书名《${bookName}》`,
-    '',
-    `共 ${chapters.length} 章`,
-    '',
-    '清洗后目录：',
-    toc || '（没有识别到章节）',
-    '',
-    '清洗正文：',
-    '',
-    outLines.join('\n'),
-  ].join('\n');
-
-  const tocList = chapters.slice().sort((a, b) => a.number - b.number).map((c) => c.heading || ('第' + c.number + '章'));
-  const cleanDoc = { 书名: bookName, 目录: tocList, 正文: outLines.join('\n') };
-  return { structured, bookName, chapterCount: chapters.length, chapters, warnings: [...new Set(warnings)], cleanDoc };
-}
 
 function repairJsonText(raw) {
   let text = String(raw || '').trim();
@@ -517,10 +100,6 @@ function parseModelJson(raw) {
   const body = first.slice(first.indexOf('{'), first.lastIndexOf('}') + 1);
   try { return JSON.parse(body); } catch { /* 继续 */ }
   try { return JSON.parse(repairJsonText(first)); } catch { return null; }
-}
-
-function requireUrl(filePath) {
-  return new URL('file://' + filePath.replace(/\\/g, '/')).href;
 }
 
 function sendJson(response, value, status = 200) {
@@ -1062,14 +641,25 @@ function writeSettings(root, patch) {
   return readSettings(root);
 }
 
-export function startApp({ root, port = 4173, host = '127.0.0.1', mock = false } = {}) {
+export function startApp({ root, port = 4173, host = '127.0.0.1', mock = false, modelConsole = null, cleanNumberTool = null } = {}) {
   ensureDir(root);
   const storage = storageMode();
+  const consoleService = modelConsole || createModelConsole({ root, resolveConfig: () => resolveLlmConfig(root, false) });
+  if (!modelConsole) setDefaultModelConsole(consoleService);
+  process.env.CORPUS_ROOT = path.resolve(root);
+  const promptService = createPromptConsole({ root, modelConsole: consoleService });
+  const cleanTool = cleanNumberTool || createCleanNumberTool({ root, modelConsole: consoleService });
+  const cleanRouter = createCleanNumberRouter({ tool: cleanTool, root });
+  const cleanManager = createCleanNumberManager({ root, modelConsole: consoleService });
 
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url || '/', `http://${request.headers.host}`);
 
     try {
+      if (await consoleService.handle(request, response, url)) return;
+      if (await promptService.handle(request, response, url)) return;
+      if (await cleanRouter.handle(request, response, url)) return;
+      if (await cleanManager.handle(request, response, url)) return;
       if (url.pathname === '/api/settings/test' && request.method === 'POST') {
         const body = JSON.parse(await readBody(request));
         const baseUrl = String(body.baseUrl || 'https://api.deepseek.com/v1').replace(/\/+$/, '');
@@ -1223,14 +813,9 @@ export function startApp({ root, port = 4173, host = '127.0.0.1', mock = false }
         // 网关是否正在生成：单次调用可能几分钟不落盘，靠这个判断"真的在跑"
         try {
           // /v1/models 在生成时仍返回 200，只有真正发一次推理请求才会被 429 拒绝
-          const probe = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-            body: JSON.stringify({ model: process.env.CORPUS_MODEL || 'qwen3.5:9b-uncensored-q8_0_64K', messages: [{ role: 'user', content: '1' }], max_tokens: 1, reasoning_effort: 'none' }),
-            signal: AbortSignal.timeout(4000),
-          });
+          const probe = await consoleService.probeBusy();
           status.gatewayStatus = probe.status;
-          status.modelBusy = probe.status === 429;
+          status.modelBusy = probe.busy;
         } catch { status.gatewayStatus = 0; status.modelBusy = false; }
         // 命令行跑的建库（build-all / cli.mjs）不在 pipelineJobs 里，用日志活跃度判断是否在跑
         try {
@@ -1285,100 +870,6 @@ export function startApp({ root, port = 4173, host = '127.0.0.1', mock = false }
           } catch { status.externalCount = null; }
         } catch { status.externalRunning = false; }
         sendJson(response, status);
-        return;
-      }
-
-      // 小说清洗：拉起 novel-clean 自己的服务，前端用 iframe 嵌它的界面
-      if (url.pathname === '/api/clean/ensure' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const cleanDir = 'C:\\Users\\win\\Documents\\deepseek-harness\\default-workspace\\novel-clean';
-        const cleanUrl = 'http://127.0.0.1:4180';
-        const wanted = String(body.model || '').trim() || resolveLlmConfig(root, false).model;
-        const alive = async () => {
-          try {
-            const probe = await fetch(cleanUrl, { signal: AbortSignal.timeout(1500) });
-            return probe.ok;
-          } catch { return false; }
-        };
-
-        // 模型变了：先关掉旧服务
-        if (wanted && cleanModel && wanted !== cleanModel && cleanProcess) {
-          try { cleanProcess.kill(); } catch { /* 忽略 */ }
-          cleanProcess = null;
-          cleanModel = '';
-          await new Promise((resolve) => setTimeout(resolve, 800));
-        }
-
-        if (await alive()) {
-          // 服务在跑，但模型和界面选的不一致 → 重启成新模型
-          let current = '';
-          try {
-            const health = await fetch(cleanUrl + '/api/health', { signal: AbortSignal.timeout(2000) }).then((r) => r.json());
-            current = String(health.model || '');
-          } catch { /* 读不到就按已运行处理 */ }
-          if (wanted && current && current !== wanted) {
-            try { cleanProcess?.kill(); } catch { /* 忽略 */ }
-            try {
-              const { execSync } = await import('node:child_process');
-              execSync('powershell -NoProfile -Command "Get-NetTCPConnection -State Listen -LocalPort 4180 -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }"', { stdio: 'ignore', timeout: 15000 });
-            } catch { /* 忽略 */ }
-            cleanProcess = null;
-            cleanModel = '';
-            await new Promise((resolve) => setTimeout(resolve, 1500));
-          } else {
-            cleanModel = current || cleanModel;
-            sendJson(response, { ok: true, url: cleanUrl, started: false, model: cleanModel || null });
-            return;
-          }
-        }
-        try {
-          const { spawn } = await import('node:child_process');
-          const env = { ...process.env, PORT: '4180' };
-          if (wanted) { env.MODEL_GATEWAY_MODEL = wanted; env.OLLAMA_MODEL = wanted; }
-          cleanProcess = spawn(process.execPath, ['server.mjs'], {
-            cwd: cleanDir, env, detached: false, stdio: 'ignore',
-          });
-          cleanProcess.on('exit', () => { cleanProcess = null; cleanModel = ''; });
-          cleanModel = wanted;
-        } catch (error) {
-          sendJson(response, { ok: false, error: '启动失败：' + error.message }, 500);
-          return;
-        }
-        for (let i = 0; i < 40; i += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          if (await alive()) { sendJson(response, { ok: true, url: cleanUrl, started: true, model: cleanModel }); return; }
-        }
-        sendJson(response, { ok: false, error: '清洗服务启动超时（20 秒）' }, 500);
-        return;
-      }
-
-      // 强制重启清洗服务：清空卡住的队列
-      if (url.pathname === '/api/clean/restart' && request.method === 'POST') {
-        const cleanDir = 'C:\\Users\\win\\Documents\\deepseek-harness\\default-workspace\\novel-clean';
-        const cleanUrl = 'http://127.0.0.1:4180';
-        const { execSync, spawn } = await import('node:child_process');
-        try {
-          execSync('powershell -NoProfile -Command "Get-NetTCPConnection -State Listen -LocalPort 4180 -ErrorAction SilentlyContinue | Select-Object -First 1 | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }"', { stdio: 'ignore', timeout: 15000 });
-        } catch { /* 没在跑 */ }
-        try { cleanProcess?.kill(); } catch { /* 忽略 */ }
-        cleanProcess = null;
-        cleanModel = '';
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        const body = JSON.parse(await readBody(request).catch(() => '{}'));
-        const wanted = String(body.model || '').trim() || resolveLlmConfig(root, false).model;
-        const env = { ...process.env, PORT: '4180' };
-        if (wanted) { env.MODEL_GATEWAY_MODEL = wanted; env.OLLAMA_MODEL = wanted; }
-        cleanProcess = spawn(process.execPath, ['server.mjs'], { cwd: cleanDir, env, detached: false, stdio: 'ignore' });
-        cleanProcess.on('exit', () => { cleanProcess = null; cleanModel = ''; });
-        cleanModel = wanted;
-        const alive = async () => {
-          try { return (await fetch(cleanUrl, { signal: AbortSignal.timeout(1500) })).ok; } catch { return false; }
-        };
-        for (let i = 0; i < 40; i += 1) {
-          await new Promise((resolve) => setTimeout(resolve, 500));
-          if (await alive()) { sendJson(response, { ok: true, url: cleanUrl, model: cleanModel }); return; }
-        }
-        sendJson(response, { ok: false, error: '重启超时' }, 500);
         return;
       }
 
@@ -1904,9 +1395,7 @@ sendJson(response, {
       // 网关可用模型列表（底部栏切换模型用）
       if (url.pathname === '/api/gateway-models' && request.method === 'GET') {
         try {
-          const res = await fetch('http://127.0.0.1:8090/v1/models', { signal: AbortSignal.timeout(6000) });
-          const data = await res.json();
-          const ids = (data.data || []).map((m) => m.id);
+          const ids = await consoleService.models();
           sendJson(response, { ok: true, models: ids });
         } catch (error) {
           sendJson(response, { ok: false, models: [], error: error.message });
@@ -2135,41 +1624,6 @@ sendJson(response, {
         return;
       }
 
-      // Prompt 控制台
-      if (url.pathname === '/api/prompts/list' && request.method === 'GET') {
-        const { listPrompts } = await import('./core/prompt-templates.mjs');
-        sendJson(response, { prompts: listPrompts() });
-        return;
-      }
-
-      if (url.pathname === '/api/prompts/item' && request.method === 'GET') {
-        const id = String(url.searchParams.get('id') || '');
-        const { getTemplate, TEMPLATES, PROMPT_META } = await import('./core/prompt-templates.mjs');
-        sendJson(response, {
-          id,
-          text: getTemplate(id),
-          defaultText: TEMPLATES[id] || '',
-          meta: PROMPT_META[id] || {},
-        });
-        return;
-      }
-
-      if (url.pathname === '/api/prompts/save' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const { saveTemplate } = await import('./core/prompt-templates.mjs');
-        saveTemplate(String(body.id || ''), String(body.text || ''));
-        sendJson(response, { ok: true });
-        return;
-      }
-
-      if (url.pathname === '/api/prompts/reset' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const { saveTemplate } = await import('./core/prompt-templates.mjs');
-        saveTemplate(String(body.id || ''), '');
-        sendJson(response, { ok: true });
-        return;
-      }
-
       // 模型调用日志：默认返回最近一轮，可指定 run
       if (url.pathname === '/api/console/conversation' && request.method === 'GET') {
         const run = String(url.searchParams.get('run') || '');
@@ -2244,249 +1698,6 @@ sendJson(response, {
           runs: runsOf(all).slice(-10),
           items,
         });
-        return;
-      }
-
-      // ===== 控制台：统一模型入口 =====
-      if (url.pathname === '/api/console/state' && request.method === 'GET') {
-        const cfg = resolveLlmConfig(root, false);
-        const running = globalThis.__consoleState?.running ?? null;
-        // 实时信息：以最近一次真实调用为准；没有调用过就说未调用
-        const logFile = path.join(root, '..', 'console-log.jsonl');
-        let last = null;
-        try {
-          if (fs.existsSync(logFile)) {
-            const lines = fs.readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).slice(-1);
-            last = lines.length ? JSON.parse(lines[0]) : null;
-          }
-        } catch { /* 忽略 */ }
-        const inflight = globalThis.__consoleInflight || [];
-        sendJson(response, {
-          called: Boolean(last || inflight.length),
-          lastModel: last?.model || inflight[0]?.model || '',
-          lastMaxTokens: last?.maxTokens || inflight[0]?.maxTokens || 0,
-          lastCacheN: last?.cacheN ?? 0,
-          lastPromptN: last?.promptN ?? 0,
-          lastAt: last?.endedAt || last?.startedAt || '',
-          lastSource: last?.source || inflight[0]?.source || '',
-          model: cfg.model,
-          maxTokens: Number(process.env.CONSOLE_MAX_TOKENS || 32768),
-          running: running === null ? null : running,
-          inflight: (globalThis.__consoleInflight || []).length,
-          enabled: globalThis.__consoleState?.enabled !== false,
-        });
-        return;
-      }
-
-      if (url.pathname === '/api/console/start' && request.method === 'POST') {
-        const { spawn } = await import('node:child_process');
-        let ok = false;
-        try {
-          const probe = await fetch('http://127.0.0.1:8090/v1/models', { signal: AbortSignal.timeout(2000) });
-          ok = probe.ok;
-        } catch { ok = false; }
-        if (!ok) {
-          try { spawn('J:\\本地模型服务器\\dist\\LocalAI\\LocalAI.exe', [], { detached: true, stdio: 'ignore' }).unref(); } catch { /* 忽略 */ }
-          for (let i = 0; i < 40; i += 1) {
-            await new Promise((r) => setTimeout(r, 1000));
-            try { if ((await fetch('http://127.0.0.1:8090/v1/models', { signal: AbortSignal.timeout(1500) })).ok) { ok = true; break; } } catch { /* 继续等 */ }
-          }
-        }
-        globalThis.__consoleState = { enabled: true, running: ok, startedAt: new Date().toISOString() };
-        sendJson(response, { ok, running: ok });
-        return;
-      }
-
-      if (url.pathname === '/api/console/stop' && request.method === 'POST') {
-        globalThis.__consoleState = { enabled: false, stoppedAt: new Date().toISOString() };
-        sendJson(response, { ok: true, running: false, enabled: false, note: '控制台已关闭，所有功能将无法调用模型（LocalAI 不受影响）' });
-        return;
-      }
-
-      if (url.pathname === '/api/console/logs' && request.method === 'GET') {
-        const file = path.join(root, '..', 'console-log.jsonl');
-        const limit = Number(url.searchParams.get('limit') || 100);
-        let rows = [];
-        try {
-          if (fs.existsSync(file)) {
-            const lines = fs.readFileSync(file, 'utf8').trim().split('\n').slice(-limit);
-            rows = lines.map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
-          }
-        } catch { /* 忽略 */ }
-        sendJson(response, { logs: rows, inflight: globalThis.__consoleInflight || [] });
-        return;
-      }
-
-      // 统一对话入口：所有服务应调用这里
-      if (url.pathname === '/api/console/chat' && request.method === 'POST') {
-        if (globalThis.__consoleState?.enabled === false) {
-          sendJson(response, { ok: false, error: '模型服务已关闭：请在控制台点「启动模型服务」' }, 503);
-          return;
-        }
-        const body = JSON.parse(await readBody(request));
-        const cfg = resolveLlmConfig(root, false);
-        const model = String(body.model || cfg.model);
-        const maxTokens = Number(body.maxTokens || process.env.CONSOLE_MAX_TOKENS || 32768);
-        const prompt = String(body.prompt || '');
-        const systemPrompt = String(body.system || '');
-        const cachePrompt = Boolean(body.cachePrompt);
-        const runId = String(body.runId || '');
-        const source = String(body.source || 'unknown');
-        const id = 'C' + Date.now().toString(36);
-        const entry = { id, runId, source, model, maxTokens, promptHead: prompt.slice(0, 2000), promptLen: prompt.length, startedAt: new Date().toISOString(), status: 'running' };
-        globalThis.__consoleInflight = globalThis.__consoleInflight || [];
-        globalThis.__consoleInflight.push(entry);
-        const logFile = path.join(root, '..', 'console-log.jsonl');
-        const writeLog = (row) => {
-          try { fs.appendFileSync(logFile, JSON.stringify(row) + '\n', 'utf8'); } catch { /* 忽略 */ }
-          try {
-            const fullFile = path.join(root, '..', 'console-log-full.jsonl');
-            fs.appendFileSync(fullFile, JSON.stringify({
-              at: row.endedAt || new Date().toISOString(),
-              runId: row.runId || runId,
-              cacheN: Number(row.cacheN || 0), promptN: Number(row.promptN || 0), ms: Number(row.ms || 0), ttftMs: Number(row.ttftMs || 0), hitRate: row.hitRate ?? null,
-              source: row.source, model: row.model, status: row.status,
-              prompt: String(row.prompt || ''), content: String(row.content || ''),
-            }) + '\n', 'utf8');
-          } catch { /* 忽略 */ }
-        };
-        try {
-          // 模型忙（429/503）时排队重试：LocalAI 并发为 1
-          // 直接走 node:http，避免 undici 默认 300 秒超时
-        const upstream = () => new Promise((resolve, reject) => {
-          const outputLimit = Number(body.maxOutputTokens || process.env.CONSOLE_MAX_OUTPUT || 0);
-          const payloadObj = {
-            model,
-            cache_prompt: cachePrompt,
-            messages: systemPrompt
-              ? [{ role: 'system', content: systemPrompt }, { role: 'user', content: prompt }]
-              : [{ role: 'user', content: prompt }],
-            stream: outputLimit > 0,
-            ...(outputLimit > 0 ? { stream_options: { include_usage: true } } : {}),
-            temperature: Number(body.temperature ?? 0.1),
-            reasoning_effort: String(body.reasoningEffort || process.env.REASONING_EFFORT || 'none'),
-            ...(body.json === false ? {} : { response_format: { type: 'json_object' } }),
-          };
-          if (Number(maxTokens) > 0) payloadObj.max_tokens = Number(maxTokens);
-          const payload = JSON.stringify(payloadObj);
-          const req = http.request({
-            host: '127.0.0.1', port: 8090, path: '/v1/chat/completions', method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + (process.env.LOCALAI_API_KEY || 'local'), 'Content-Length': Buffer.byteLength(payload) },
-            timeout: 0,
-          }, (res) => {
-            if (!payloadObj.stream) {
-              let text = '';
-              res.setEncoding('utf8');
-              res.on('data', (c) => { text += c; });
-              res.on('end', () => {
-                let json = {};
-                try { json = JSON.parse(text || '{}'); } catch { /* 忽略 */ }
-                resolve({ status: res.statusCode, ok: res.statusCode >= 200 && res.statusCode < 300, body: json, raw: text });
-              });
-              return;
-            }
-            let buffer = '';
-            let content = '';
-            let usage = null;
-            let aborted = false;
-            let firstTokenMs = 0;
-            const startedAtMs = Date.now();
-            res.setEncoding('utf8');
-            res.on('data', (chunk) => {
-              if (aborted) return;
-              buffer += chunk;
-              const parts = buffer.split('\n');
-              buffer = parts.pop() || '';
-              for (const line of parts) {
-                const s = line.trim();
-                if (!s.startsWith('data:')) continue;
-                const dataText = s.slice(5).trim();
-                if (!dataText || dataText === '[DONE]') continue;
-                let evt = null;
-                try { evt = JSON.parse(dataText); } catch { continue; }
-                const delta = evt.choices?.[0]?.delta?.content || '';
-                if (delta) { content += delta; if (!firstTokenMs) firstTokenMs = Date.now() - startedAtMs; }
-                if (evt.usage) usage = evt.usage;
-                if (content.length > outputLimit * 1.7) {
-                  aborted = true;
-                  try { req.destroy(); } catch { /* 忽略 */ }
-                  try { res.destroy(); } catch { /* 忽略 */ }
-                  resolve({ status: 200, ok: false, tooLong: true, firstTokenMs, body: { error: { message: '输出超限（约 ' + Math.round(content.length / 1.7) + ' token）' } }, raw: content });
-                  return;
-                }
-              }
-            });
-            res.on('end', () => {
-              if (aborted) return;
-              resolve({ status: 200, ok: true, firstTokenMs, body: { choices: [{ message: { content } }], usage }, raw: content });
-            });
-            res.on('error', (error) => { if (!aborted) reject(error); });
-          });
-          req.setTimeout(0);
-          req.on('error', (error) => { if (!error || error.code !== 'ECONNRESET') reject(error); });
-          req.end(payload);
-        });
-        const callUpstream = async () => {
-          for (let attempt = 0; attempt < 40; attempt += 1) {
-            const r = await upstream();
-            if (r.status !== 429 && r.status !== 503) return r;
-            await new Promise((res) => setTimeout(res, 8000));
-          }
-          throw new Error('模型持续忙（429/503），已重试 40 次');
-        };
-          const reply = await callUpstream();
-          const data = reply.body || {};
-          if (!reply.ok) {
-            const msg = data?.error?.message || data?.error || ('HTTP ' + reply.status);
-            const doneErr = { ...entry, status: 'error', http: reply.status, error: String(msg).slice(0, 200), endedAt: new Date().toISOString() };
-            globalThis.__consoleInflight = globalThis.__consoleInflight.filter((x) => x.id !== id);
-            writeLog(doneErr);
-            sendJson(response, { ok: false, error: String(msg).slice(0, 200), http: reply.status }, 502);
-            return;
-          }
-          const content = String(data.choices?.[0]?.message?.content || '');
-          // 同时保留 usage 与 timings，两者都可能缺失或被显式写 0
-          const rawUsage = data.usage || null;
-          const rawTimings = data.timings || null;
-          const usageCached = Number(rawUsage?.prompt_tokens_details?.cached_tokens ?? rawUsage?.prompt_cache_hit_tokens ?? 0) || 0;
-          const timingCached = Number(rawTimings?.cache_n ?? 0) || 0;
-          const promptTotal = Number(rawUsage?.prompt_tokens ?? 0) || 0;
-          // 网关展示层优先 usage，但显式 0 会盖掉 timings，这里取两者较大的可靠值
-          let cacheN = Math.max(usageCached, timingCached);
-          let promptN = promptTotal > 0 ? Math.max(0, promptTotal - cacheN) : Number(rawTimings?.prompt_n ?? 0);
-          let hitRate = (cacheN + promptN) > 0 ? cacheN / (cacheN + promptN) : null;
-
-          // LocalAI 的缓存统计在生成结束后才写入网关看板：请求完成后向 8091 取最近一条
-          try {
-            const dashUrl = process.env.LOCALAI_DASHBOARD || 'http://127.0.0.1:8091/api/dashboard';
-            const dash = await fetch(dashUrl, { signal: AbortSignal.timeout(4000) }).then((r) => r.json());
-            const actList = Array.isArray(dash.activity) ? dash.activity : ((dash.activity && (dash.activity.requests || dash.activity.events)) || []);
-            const acts = actList.filter((a) => a && a.cache && typeof a.cache.hit_rate === 'number');
-            acts.sort((a, b) => (b.started_at_ms || 0) - (a.started_at_ms || 0));
-            const last = acts[0];
-            if (last) {
-              const cached = Number(last.cache.cached_tokens || 0);
-              const dashTtft = Number(last.first_token_ms || 0);
-              if (dashTtft > 0) reply.firstTokenMs = dashTtft;
-              const input = Number(last.usage?.input_tokens || last.cache.input_tokens || 0);
-              // 看板可能被显式 0 覆盖，只在它更高时采用
-              if (input > 0 && cached > cacheN) {
-                cacheN = cached;
-                promptN = Math.max(0, input - cached);
-                hitRate = last.cache.hit_rate;
-              }
-            }
-          } catch { /* 网关看板不可用时退回 timings */ }
-          const done = { ...entry, status: 'ok', http: reply.status, chars: content.length, cacheN, promptN, hitRate, ttftMs: Number(reply.firstTokenMs || 0), usageCached, timingCached, promptTotal, rawUsage, rawTimings, contentHead: content.slice(0, 4000), prompt, content, endedAt: new Date().toISOString(), ms: Date.now() - new Date(entry.startedAt).getTime() };
-          globalThis.__consoleInflight = globalThis.__consoleInflight.filter((x) => x.id !== id);
-          writeLog(done);
-          sendJson(response, { ok: true, content, usage: data.usage || null, model, id });
-        } catch (error) {
-          const done = { ...entry, status: 'error', error: error.message, endedAt: new Date().toISOString() };
-          globalThis.__consoleInflight = globalThis.__consoleInflight.filter((x) => x.id !== id);
-          writeLog(done);
-          sendJson(response, { ok: false, error: error.message }, 502);
-        }
         return;
       }
 
@@ -2939,40 +2150,6 @@ sendJson(response, {
         return;
       }
 
-      // 角色与人称：读取
-      if (url.pathname === '/api/characters' && request.method === 'GET') {
-        const id = String(url.searchParams.get('id') || '');
-        const dirs = layout(path.join(root, id));
-        try { fs.mkdirSync(dirs.l2, { recursive: true }); } catch { /* 忽略 */ }
-        const file = path.join(dirs.l2, 'mentions.json');
-        if (!fs.existsSync(file)) { sendJson(response, { error: '这本书还没有角色分析结果' }, 404); return; }
-        const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-        const book = fs.existsSync(dirs.book) ? JSON.parse(fs.readFileSync(dirs.book, 'utf8')) : null;
-        const textOf = new Map();
-        if (book) {
-          for (const chapter of book.chapters || []) for (const para of chapter.paragraphs || []) for (const s of para.sentences || []) {
-            const n = Number(String(s.sid || s.id || '').replace(/^.*S/, ''));
-            if (n) textOf.set(n, s.text);
-          }
-        }
-        const mentions = (doc.mentions || []).map((m) => ({
-          ...m,
-          samples: (m.sentences || []).slice(0, 2).map((n) => 'S' + n + ' ' + (textOf.get(n) || '').slice(0, 40)),
-        }));
-        const scenesFile = path.join(dirs.l2, 'scenes-llm.json');
-        const scenesTotal = fs.existsSync(scenesFile) ? (JSON.parse(fs.readFileSync(scenesFile, 'utf8')).scenes || []).length : 0;
-        const sceneList = fs.existsSync(scenesFile) ? (JSON.parse(fs.readFileSync(scenesFile, 'utf8')).scenes || []) : [];
-        const sceneWithText = sceneList.map((s) => {
-          const from = Number(String(s.from).slice(1));
-          const to = Number(String(s.to).slice(1));
-          const text = [];
-          for (let n = from; n <= to; n += 1) if (textOf.has(n)) text.push({ n, text: textOf.get(n) });
-          return { ...s, text };
-        });
-        sendJson(response, { ...doc, scenes: sceneWithText, scenesTotal, mentions });
-        return;
-      }
-
       // 角色与人称：生成
       if (url.pathname === '/api/characters/build' && request.method === 'POST') {
         const body = JSON.parse(await readBody(request));
@@ -3387,19 +2564,10 @@ sendJson(response, {
         const model = resolveLlmConfig(root, false).model;
 
         const callModel = async (prompt) => {
-          const reply = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-            body: JSON.stringify({
-              model, messages: [{ role: 'user', content: prompt }],
-              stream: false, max_tokens: 16384, temperature: 0.2,
-              reasoning_effort: 'none', response_format: { type: 'json_object' },
-              signal: AbortSignal.timeout(1800000),
-            }),
-          });
-          if (!reply.ok) return null;
-          const data = await reply.json();
-          return parseModelJson(String(data.choices?.[0]?.message?.content || ''));
+          try {
+            const reply = await consoleService.chat({ prompt, model, maxTokens: 16384, temperature: 0.2, source: 'scene-detail' });
+            return parseModelJson(String(reply.content || ''));
+          } catch { return null; }
         };
 
         // 分段：每段约 3000 字，按句子边界切
@@ -3579,31 +2747,42 @@ sendJson(response, {
           sendJson(response, { ok: false, error: '已有切分任务在跑：' + globalThis.__sceneJob.bookId }, 409);
           return;
         }
+        // 未完成任务保留章节检查点；源文件更新后或显式 resume:false 时重新切分。
+        const checkpointFiles = ['scenes.progress.json', 'scenes.partial.jsonl'].map(name=>path.join(dirs.l2,name));
+        const resumed = body.resume !== false && !fs.existsSync(target)
+          && !fs.existsSync(path.join(dirs.l2,'scenes.done.json'))
+          && checkpointFiles.every(file=>fs.existsSync(file) && fs.statSync(file).mtimeMs>=fs.statSync(dirs.book).mtimeMs);
         // 先备份旧结果，再清空（避免误删无法恢复）
         const stamp = new Date().toISOString().replace(/[:.]/g, '-');
         let backedUp = 0;
-        for (const name of ['scenes-llm.json', 'scenes.progress.json', 'scenes.partial.jsonl', 'scenes.done.json']) {
+        for (const name of ['scenes-llm.json', 'scenes.progress.json', 'scenes.partial.jsonl', 'scenes.done.json', 'segmentation.verify.json']) {
           const f = path.join(dirs.l2, name);
           if (!fs.existsSync(f)) continue;
           try {
             fs.copyFileSync(f, path.join(dirs.l2, name + '.bak-' + stamp));
             backedUp += 1;
           } catch { /* 忽略 */ }
-          fs.rmSync(f, { force: true });
+          if (!resumed || !['scenes.progress.json','scenes.partial.jsonl'].includes(name)) fs.rmSync(f, { force: true });
         }
         if (backedUp) console.log('[切分] 已备份 ' + backedUp + ' 个旧文件：' + stamp);
         const { spawn } = await import('node:child_process');
-        const job = { running: true, bookId, startedAt: new Date().toISOString(), phase: 'segment' };
+        const job = { running: true, bookId, startedAt: new Date().toISOString(), phase: 'segment', resumed };
         globalThis.__sceneJob = job;
         const child = spawn(process.execPath, ['tools/segment-scenes-llm.mjs', dirs.book, target], {
           cwd: process.cwd(),
-          env: { ...process.env, CORPUS_MODEL: resolveLlmConfig(root, false).model },
+          env: { ...process.env, CORPUS_ROOT: path.resolve(root), CORPUS_MODEL: resolveTabModel('scenesview', resolveLlmConfig(root, false).model, process.env.CORPUS_MODEL) },
           stdio: 'ignore',
+          windowsHide: true,
+        });
+        child.on('error', (error) => {
+          job.running = false;
+          job.phase = 'failed';
+          job.error = '无法启动场景切分：' + error.message;
         });
         child.on('exit', (code) => {
-          job.phase = code === 0 ? 'split' : 'failed';
+          job.running = false;
           if (code !== 0) {
-            job.running = false;
+            job.phase = 'failed';
             // 把校验报告里的具体原因带给界面
             let detail = '';
             try {
@@ -3616,426 +2795,19 @@ sendJson(response, {
             job.error = detail ? ('切分校验未通过：' + detail) : ('切分进程退出码 ' + code);
             return;
           }
-          const splitter = spawn(process.execPath, ['tools/split-long-scenes.mjs', path.join(root, bookId), '120'], { cwd: process.cwd(), stdio: 'ignore' });
-          splitter.on('exit', (code2) => {
-            job.running = false;
-            job.phase = code2 === 0 ? 'done' : 'failed';
-            if (code2 !== 0) job.error = '二次切分退出码 ' + code2;
-            try {
-              const doc = JSON.parse(fs.readFileSync(target, 'utf8'));
-              writeJsonAtomic(path.join(dirs.l2, 'scenes.done.json'), {
-                at: new Date().toISOString(), scenes: doc.scenes?.length || 0, totals: doc.totals || {},
-              });
-            } catch { /* 忽略 */ }
-          });
-        });
-        sendJson(response, { ok: true, started: true, bookId });
-        return;
-      }
-
-      // 场景详述：分段生成（每段约 3000 字），合并人物与情节，避免长场景被截断
-      if (url.pathname === '/api/scenes/detail' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const id = String(body.id || '');
-        const sceneId = String(body.sceneId || '');
-        const dirs = layout(path.join(root, id));
-        try { fs.mkdirSync(dirs.l2, { recursive: true }); } catch { /* 忽略 */ }
-        const scenesFile = path.join(dirs.l2, 'scenes-llm.json');
-        if (!fs.existsSync(scenesFile)) { sendJson(response, { error: '还没有场景切分' }, 400); return; }
-        const scene = (JSON.parse(fs.readFileSync(scenesFile, 'utf8')).scenes || []).find((s) => s.sceneId === sceneId);
-        if (!scene) { sendJson(response, { error: '没有这个场景' }, 404); return; }
-
-        const book = JSON.parse(fs.readFileSync(dirs.book, 'utf8'));
-        const from = Number(String(scene.from).slice(1));
-        const to = Number(String(scene.to).slice(1));
-        const lines = [];
-        for (const c of book.chapters) for (const p of c.paragraphs || []) for (const s of p.sentences || []) {
-          const n = Number(String(s.sid || s.id || '').replace(/^.*S/, ''));
-          if (n >= from && n <= to) lines.push(n + '. ' + String(s.text || ''));
-        }
-
-        const charFile = path.join(dirs.l2, 'characters.json');
-        const characters = fs.existsSync(charFile) ? (JSON.parse(fs.readFileSync(charFile, 'utf8')).characters || []) : [];
-        const relFile = path.join(dirs.l2, 'relations.json');
-        const relations = fs.existsSync(relFile) ? (JSON.parse(fs.readFileSync(relFile, 'utf8')).relations || []) : [];
-        const model = resolveLlmConfig(root, false).model;
-
-        const callModel = async (prompt) => {
-          const reply = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-            body: JSON.stringify({
-              model, messages: [{ role: 'user', content: prompt }],
-              stream: false, max_tokens: 16384, temperature: 0.2,
-              reasoning_effort: 'none', response_format: { type: 'json_object' },
-              signal: AbortSignal.timeout(1800000),
-            }),
-          });
-          if (!reply.ok) return null;
-          const data = await reply.json();
-          return parseModelJson(String(data.choices?.[0]?.message?.content || ''));
-        };
-
-        // 分段：每段约 3000 字，按句子边界切
-        const chunks = [];
-        let buffer = [];
-        let size = 0;
-        for (const line of lines) {
-          buffer.push(line);
-          size += line.length;
-          if (size >= 20000) { chunks.push(buffer); buffer = []; size = 0; }  // 单场景一次给完
-        }
-        if (buffer.length) chunks.push(buffer);
-
-        const people = new Map();
-        const steps = [];
-        const doubts = new Set();
-        let failed = '';
-
-        for (let ci = 0; ci < chunks.length; ci += 1) {
-          const chunk = chunks[ci];
-          const prompt = [
-            '角色表：', characters.map((c) => c.id + ' ' + c.name).join(' / ') || '（无）',
-            '',
-            '角色关系（可参考）：', relations.slice(0, 30).map((r) => r.fromName + '-' + r.type + '->' + r.toName).join('；') || '（无）',
-            '',
-            '这是同一个场景的第 ' + (ci + 1) + '/' + chunks.length + ' 段原文（每行以句子号开头）。',
-            '请只针对本段输出：',
-            '1. 本段出场人物：真名、衣着容貌、身体部位（按原文顺序）、处境现状、本段做了什么',
-            '2. 情节经过：按动作逐步拆解，一步写一个动作变化（谁用哪个部位、碰/插入/揉捏/撕开哪里、体位变化、衣物状态、身体反应、说了什么）',
-            '   禁止概括，原文每 2–4 句至少一步',
-            '3. 疑问：只列「与预处理信息冲突」或「无法确定」的点，每条必须带证据句子号',
-            '',
-            '硬性要求：',
-            '· 不使用人称代词（他/她/其/此人/对方），一律写真名',
-            '· 人物身份依据原文，不许预设标签',
-            '',
-            '只返回 JSON：',
-            '{"人物":[{"姓名":"真名","身份":"…","衣着容貌":"…","身体部位":[{"部位":"大腿","状态":"…"}],"处境现状":"…","在本场做的事":"…"}],',
-            ' "情节":[{"步骤":1,"内容":"…"}],',
-            ' "疑问":[{"编号":"Q001","类型":"关系冲突","描述":"…","预处理":"真名表里的关系","分析":"本场读到的关系","证据句":[26,27]}]}',
-          '',
-          '【疑问类型，只能选这几种】',
-          '· 关系冲突：本场读到的关系与「角色关系」表不一致（预处理填表里的，分析填本场的）',
-          '· 未知人物：出现真名表里没有的人名（描述填该人名）',
-          '· 身份冲突：本场身份/性别与真名表矛盾',
-          '· 边界可疑：本场开头或结尾明显属于另一场',
-          '· 情节矛盾：本场与前情或已知关系无法自洽',
-            '',
-            '【本段原文】', chunk.join('\n'),
-          ].join('\n');
-
-          let part = await callModel(prompt);
-          if (!part || !Array.isArray(part['人物']) || !Array.isArray(part['情节'])) {
-            const strict = await callModel(prompt + '\n\n上一次输出不合格。必须包含「人物」数组与「情节」数组，只输出合法 JSON。');
-            part = strict;
+          // 模型结果已通过完整覆盖校验，不能再按长度改变它的语义边界。
+          try {
+            const doc = JSON.parse(fs.readFileSync(target, 'utf8'));
+            writeJsonAtomic(path.join(dirs.l2, 'scenes.done.json'), {
+              at: new Date().toISOString(), scenes: doc.scenes?.length || 0, totals: doc.totals || {},
+            });
+            job.phase = 'done';
+          } catch (error) {
+            job.phase = 'failed';
+            job.error = '保存场景切分完成状态失败：' + error.message;
           }
-          if (!part || !Array.isArray(part['情节'])) { failed = '第 ' + (ci + 1) + ' 段生成失败'; break; }
-
-          for (const person of part['人物'] || []) {
-            const name = String(person['姓名'] || '').trim();
-            if (!name) continue;
-            if (!people.has(name)) people.set(name, { ...person, 姓名: name });
-            else {
-              const prev = people.get(name);
-              prev['在本场做的事'] = [prev['在本场做的事'], person['在本场做的事']].filter(Boolean).join('；');
-              if (!prev['衣着容貌'] && person['衣着容貌']) prev['衣着容貌'] = person['衣着容貌'];
-              if (!prev['处境现状'] && person['处境现状']) prev['处境现状'] = person['处境现状'];
-              const parts = prev['身体部位'] || [];
-              for (const bp of person['身体部位'] || []) {
-                if (!parts.some((x) => x['部位'] === bp['部位'])) parts.push(bp);
-              }
-              prev['身体部位'] = parts;
-            }
-          }
-          for (const step of part['情节'] || []) {
-            const content = String(step['内容'] || '').trim();
-            if (content) steps.push({ 步骤: steps.length + 1, 内容: content });
-          }
-          for (const d of part['疑点'] || []) if (d) doubts.add(String(d));
-        }
-
-        if (failed) { sendJson(response, { error: failed }, 500); return; }
-
-        const detail = {
-          人物: [...people.values()],
-          情节: steps,
-          疑点: [...doubts],
-        };
-        const sentenceCount = to - from + 1;
-        const problem = validateDetail(detail, sentenceCount);
-        const pronounHits = (JSON.stringify(detail).match(/[他她]们?|其|此人|对方|那人/g) || []).length;
-        const outFile = path.join(dirs.l2, 'scene-details.json');
-        withJsonLock(outFile, () => {
-        const store = fs.existsSync(outFile) ? JSON.parse(fs.readFileSync(outFile, 'utf8')) : { details: {}, index: {} };
-        store.index = store.index || {};
-        const detailId = store.details[sceneId]?.detailId || 'SD' + String(Object.keys(store.details).length + 1).padStart(3, '0');
-        store.details[sceneId] = {
-          ...detail, detailId, sceneId,
-          chunks: chunks.length,
-          clean: pronounHits === 0,
-          pronounHits,
-          problem,
-          generatedAt: new Date().toISOString(),
-        };
-        store.index[detailId] = sceneId;
-        writeJsonAtomic(outFile, store);
-        sendJson(response, { ok: true, sceneId, detailId, chunks: chunks.length, problem, detail: store.details[sceneId] });
         });
-        return;
-      }
-
-      // 场景切分：进度
-      if (url.pathname === '/api/scenes/progress' && request.method === 'GET') {
-        const id = String(url.searchParams.get('id') || '');
-        const dirs = layout(path.join(root, id));
-        try { fs.mkdirSync(dirs.l2, { recursive: true }); } catch { /* 忽略 */ }
-        const book = fs.existsSync(dirs.book) ? JSON.parse(fs.readFileSync(dirs.book, 'utf8')) : null;
-        let total = 0;
-        if (book) for (const c of book.chapters || []) for (const p of c.paragraphs || []) total += (p.sentences || []).length;
-
-        const readRanges = (file) => {
-          const out = [];
-          if (!fs.existsSync(file)) return out;
-          for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-            if (!line.trim()) continue;
-            try { const r = JSON.parse(line); out.push([Number(String(r.from).slice(1)), Number(String(r.to).slice(1))]); } catch { /* 忽略 */ }
-          }
-          return out;
-        };
-        const partialFile = path.join(dirs.l2, 'scenes.partial.jsonl');
-        const finalFile = path.join(dirs.l2, 'scenes-llm.json');
-        let ranges = readRanges(partialFile);
-        if (!ranges.length && fs.existsSync(finalFile)) {
-          ranges = (JSON.parse(fs.readFileSync(finalFile, 'utf8')).scenes || []).map((s) => [Number(String(s.from).slice(1)), Number(String(s.to).slice(1))]);
-        }
-        const covered = new Set();
-        for (const [f, t2] of ranges) for (let n = f; n <= t2; n += 1) covered.add(n);
-        const progressFile = path.join(dirs.l2, 'scenes.progress.json');
-        const chaptersDone = fs.existsSync(progressFile) ? (JSON.parse(fs.readFileSync(progressFile, 'utf8')).chapters || []).length : 0;
-        sendJson(response, {
-          total, done: covered.size, percent: total ? Math.round((covered.size / total) * 100) : 0,
-          chaptersDone, chaptersTotal: (book?.chapters || []).length,
-          running: fs.existsSync(partialFile),
-        });
-        return;
-      }
-
-      // 场景切分：重新切分全书（清空旧结果 → 全量模型切分 → 按 120 句上限再切）
-      if (url.pathname === '/api/scenes/segment' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const bookId = String(body.id || '');
-        const dirs = layout(path.join(root, bookId));
-        if (!fs.existsSync(dirs.book)) { sendJson(response, { error: '找不到这本书' }, 404); return; }
-        const target = path.join(dirs.l2, 'scenes-llm.json');
-        const { spawnSync } = await import('node:child_process');
-        // 清空旧结果与进度，确保全量重切
-        for (const name of ['scenes-llm.json', 'scenes.progress.json', 'scenes.partial.jsonl']) {
-          const f = path.join(dirs.l2, name);
-          if (fs.existsSync(f)) fs.rmSync(f, { force: true });
-        }
-        const run = spawnSync(process.execPath, ['tools/segment-scenes-llm.mjs', dirs.book, target], {
-          cwd: process.cwd(), encoding: 'utf8', timeout: 6 * 3600 * 1000,
-          env: { ...process.env, CORPUS_MODEL: resolveLlmConfig(root, false).model },
-        });
-        if (run.status !== 0) { sendJson(response, { error: (run.stderr || run.stdout || '切分失败').slice(-300) }, 500); return; }
-        // 按 120 句上限二次切分
-        const split = spawnSync(process.execPath, ['tools/split-long-scenes.mjs', path.join(root, bookId), '120'], {
-          cwd: process.cwd(), encoding: 'utf8', timeout: 600 * 1000,
-        });
-        const doc = JSON.parse(fs.readFileSync(target, 'utf8'));
-        sendJson(response, {
-          ok: true, added: doc.scenes.length, kept: 0, totals: doc.totals,
-          splitLog: (split.stdout || '').trim().split('\n').slice(-2),
-        });
-        return;
-      }
-
-      // 场景详述：分段生成（每段约 3000 字），合并人物与情节，避免长场景被截断
-      if (url.pathname === '/api/scenes/detail' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const id = String(body.id || '');
-        const sceneId = String(body.sceneId || '');
-        const dirs = layout(path.join(root, id));
-        try { fs.mkdirSync(dirs.l2, { recursive: true }); } catch { /* 忽略 */ }
-        const scenesFile = path.join(dirs.l2, 'scenes-llm.json');
-        if (!fs.existsSync(scenesFile)) { sendJson(response, { error: '还没有场景切分' }, 400); return; }
-        const scene = (JSON.parse(fs.readFileSync(scenesFile, 'utf8')).scenes || []).find((s) => s.sceneId === sceneId);
-        if (!scene) { sendJson(response, { error: '没有这个场景' }, 404); return; }
-
-        const book = JSON.parse(fs.readFileSync(dirs.book, 'utf8'));
-        const from = Number(String(scene.from).slice(1));
-        const to = Number(String(scene.to).slice(1));
-        const lines = [];
-        for (const c of book.chapters) for (const p of c.paragraphs || []) for (const s of p.sentences || []) {
-          const n = Number(String(s.sid || s.id || '').replace(/^.*S/, ''));
-          if (n >= from && n <= to) lines.push(n + '. ' + String(s.text || ''));
-        }
-
-        const charFile = path.join(dirs.l2, 'characters.json');
-        const characters = fs.existsSync(charFile) ? (JSON.parse(fs.readFileSync(charFile, 'utf8')).characters || []) : [];
-        const relFile = path.join(dirs.l2, 'relations.json');
-        const relations = fs.existsSync(relFile) ? (JSON.parse(fs.readFileSync(relFile, 'utf8')).relations || []) : [];
-        const model = resolveLlmConfig(root, false).model;
-
-        const callModel = async (prompt) => {
-          const reply = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-            body: JSON.stringify({
-              model, messages: [{ role: 'user', content: prompt }],
-              stream: false, max_tokens: 16384, temperature: 0.2,
-              reasoning_effort: 'none', response_format: { type: 'json_object' },
-              signal: AbortSignal.timeout(1800000),
-            }),
-          });
-          if (!reply.ok) return null;
-          const data = await reply.json();
-          return parseModelJson(String(data.choices?.[0]?.message?.content || ''));
-        };
-
-        // 分段：每段约 3000 字，按句子边界切
-        const chunks = [];
-        let buffer = [];
-        let size = 0;
-        for (const line of lines) {
-          buffer.push(line);
-          size += line.length;
-          if (size >= 20000) { chunks.push(buffer); buffer = []; size = 0; }  // 单场景一次给完
-        }
-        if (buffer.length) chunks.push(buffer);
-
-        const people = new Map();
-        const steps = [];
-        const doubts = new Set();
-        let failed = '';
-
-        for (let ci = 0; ci < chunks.length; ci += 1) {
-          const chunk = chunks[ci];
-          const prompt = [
-            '角色表：', characters.map((c) => c.id + ' ' + c.name).join(' / ') || '（无）',
-            '',
-            '角色关系（可参考）：', relations.slice(0, 30).map((r) => r.fromName + '-' + r.type + '->' + r.toName).join('；') || '（无）',
-            '',
-            '这是同一个场景的第 ' + (ci + 1) + '/' + chunks.length + ' 段原文（每行以句子号开头）。',
-            '请只针对本段输出：',
-            '1. 本段出场人物：真名、衣着容貌、身体部位（按原文顺序）、处境现状、本段做了什么',
-            '2. 情节经过：按动作逐步拆解，一步写一个动作变化（谁用哪个部位、碰/插入/揉捏/撕开哪里、体位变化、衣物状态、身体反应、说了什么）',
-            '   禁止概括，原文每 2–4 句至少一步',
-            '3. 疑点',
-            '',
-            '硬性要求：',
-            '· 不使用人称代词（他/她/其/此人/对方），一律写真名',
-            '· 人物身份依据原文，不许预设标签',
-            '',
-            '只返回 JSON：',
-            '{"人物":[{"姓名":"真名","身份":"…","衣着容貌":"…","身体部位":[{"部位":"大腿","状态":"…"}],"处境现状":"…","在本场做的事":"…"}],',
-            ' "情节":[{"步骤":1,"内容":"…"}],',
-            ' "疑点":["…"]}',
-            '',
-            '【本段原文】', chunk.join('\n'),
-          ].join('\n');
-
-          let part = await callModel(prompt);
-          if (!part || !Array.isArray(part['人物']) || !Array.isArray(part['情节'])) {
-            const strict = await callModel(prompt + '\n\n上一次输出不合格。必须包含「人物」数组与「情节」数组，只输出合法 JSON。');
-            part = strict;
-          }
-          if (!part || !Array.isArray(part['情节'])) { failed = '第 ' + (ci + 1) + ' 段生成失败'; break; }
-
-          for (const person of part['人物'] || []) {
-            const name = String(person['姓名'] || '').trim();
-            if (!name) continue;
-            if (!people.has(name)) people.set(name, { ...person, 姓名: name });
-            else {
-              const prev = people.get(name);
-              prev['在本场做的事'] = [prev['在本场做的事'], person['在本场做的事']].filter(Boolean).join('；');
-              if (!prev['衣着容貌'] && person['衣着容貌']) prev['衣着容貌'] = person['衣着容貌'];
-              if (!prev['处境现状'] && person['处境现状']) prev['处境现状'] = person['处境现状'];
-              const parts = prev['身体部位'] || [];
-              for (const bp of person['身体部位'] || []) {
-                if (!parts.some((x) => x['部位'] === bp['部位'])) parts.push(bp);
-              }
-              prev['身体部位'] = parts;
-            }
-          }
-          for (const step of part['情节'] || []) {
-            const content = String(step['内容'] || '').trim();
-            if (content) steps.push({ 步骤: steps.length + 1, 内容: content });
-          }
-          for (const d of part['疑点'] || []) if (d) doubts.add(String(d));
-        }
-
-        if (failed) { sendJson(response, { error: failed }, 500); return; }
-
-        const detail = {
-          人物: [...people.values()],
-          情节: steps,
-          疑点: [...doubts],
-        };
-        const sentenceCount = to - from + 1;
-        const problem = validateDetail(detail, sentenceCount);
-        const pronounHits = (JSON.stringify(detail).match(/[他她]们?|其|此人|对方|那人/g) || []).length;
-        const outFile = path.join(dirs.l2, 'scene-details.json');
-        withJsonLock(outFile, () => {
-        const store = fs.existsSync(outFile) ? JSON.parse(fs.readFileSync(outFile, 'utf8')) : { details: {}, index: {} };
-        store.index = store.index || {};
-        const detailId = store.details[sceneId]?.detailId || 'SD' + String(Object.keys(store.details).length + 1).padStart(3, '0');
-        store.details[sceneId] = {
-          ...detail, detailId, sceneId,
-          chunks: chunks.length,
-          clean: pronounHits === 0,
-          pronounHits,
-          problem,
-          generatedAt: new Date().toISOString(),
-        };
-        store.index[detailId] = sceneId;
-        writeJsonAtomic(outFile, store);
-        sendJson(response, { ok: true, sceneId, detailId, chunks: chunks.length, problem, detail: store.details[sceneId] });
-        });
-        return;
-      }
-
-      // 场景切分：对某本书跑模型切分，结果增量并入工程
-      if (url.pathname === '/api/scenes/segment' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const bookId = String(body.id || '');
-        const dirs = layout(path.join(root, bookId));
-        if (!fs.existsSync(dirs.book)) { sendJson(response, { error: '找不到这本书' }, 404); return; }
-        const target = path.join(dirs.l2, 'scenes-llm.json');
-        const { spawnSync } = await import('node:child_process');
-        const tmp = path.join(process.cwd(), 'out', 'scenes-tmp-' + Date.now() + '-' + process.pid + '-' + Math.random().toString(36).slice(2) + '.json');
-        const result = spawnSync(process.execPath, ['tools/segment-scenes-llm.mjs', dirs.book, tmp], {
-          cwd: process.cwd(), encoding: 'utf8', timeout: 3 * 3600 * 1000,
-          env: { ...process.env, CORPUS_MODEL: resolveLlmConfig(root, false).model },
-        });
-        if (result.status !== 0) { sendJson(response, { error: (result.stderr || result.stdout || '切分失败').slice(-300) }, 500); return; }
-        const fresh = JSON.parse(fs.readFileSync(tmp, 'utf8'));
-        withJsonLock(target, () => {
-        const existing = fs.existsSync(target) ? JSON.parse(fs.readFileSync(target, 'utf8')) : null;
-        const done = new Set((existing?.scenes || []).map((s) => s.chapterId));
-        const keep = (existing?.scenes || []).filter((s) => done.has(s.chapterId));
-        const added = (fresh.scenes || []).filter((s) => !done.has(s.chapterId));
-        const scenes = [...keep, ...added];
-        scenes.forEach((s, i) => { s.sceneId = 'SC' + String(i + 1).padStart(3, '0'); });
-        const doc = {
-          generatedAt: new Date().toISOString(),
-          source: path.basename(dirs.book),
-          mergeRule: '少于 20 句的场景并入同章前一场；增量并入，已有章节不重复切',
-          totals: {
-            chapters: fresh.totals?.chapters ?? 0,
-            scenes: scenes.length,
-            sentences: scenes.reduce((n, s) => n + (s.sentences || 0), 0),
-            avgSentences: Number((scenes.reduce((n, s) => n + (s.sentences || 0), 0) / Math.max(1, scenes.length)).toFixed(1)),
-            modelChapters: fresh.totals?.modelChapters ?? 0,
-            ruleChapters: fresh.totals?.ruleChapters ?? 0,
-          },
-          scenes,
-        };
-        writeJsonAtomic(target, doc);
-        try { fs.rmSync(tmp, { force: true }); } catch { /* 忽略 */ }
-        sendJson(response, { ok: true, added: added.length, kept: keep.length, totals: doc.totals });
-        });
+        sendJson(response, { ok: true, started: true, bookId, resumed });
         return;
       }
 
@@ -4100,204 +2872,6 @@ sendJson(response, {
           chapters.push({ id: chapter.id, title: chapter.title || chapter.id, paragraphs: pids });
         }
         sendJson(response, { bookName: book.title || id, chapters, paragraphs, sentences });
-        return;
-      }
-
-      // 清洗：用户提供的章节标题参考
-      if (url.pathname === '/api/clean/reference' && request.method === 'GET') {
-        const ref = readCleanReference();
-        sendJson(response, { ok: true, reference: ref });
-        return;
-      }
-
-      if (url.pathname === '/api/clean/reference' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const ref = String(body.reference || '').slice(0, 2000);
-        saveCleanReference(ref);
-        sendJson(response, { ok: true, reference: ref });
-        return;
-      }
-
-      // 小说清洗（直接调用 novel-clean 的核心，不再起独立服务）
-      if (url.pathname === '/api/clean/run' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const name = String(body.name || '未命名.txt');
-        const rawContent = typeof body.content === 'string' ? body.content : '';
-        // 源稿常见把空格/换行转成 HTML 实体（&#x20; 等），先还原成正常字符
-        const unescapeEntities = (text) => String(text || '')
-          .replace(/&#x20;/gi, ' ')
-          .replace(/&nbsp;|&#160;/gi, ' ')
-          .replace(/&#12288;/g, '\u3000')
-          .replace(/&#10;|&#xA;/gi, '\n')
-          .replace(/&#9;|&#x9;/gi, '\t')
-          .replace(/&quot;|&#34;/gi, '"')
-          .replace(/&#39;|&apos;/gi, "'")
-          .replace(/&lt;/gi, '<')
-          .replace(/&gt;/gi, '>')
-          .replace(/&amp;/gi, '&');
-        const content = unescapeEntities(rawContent);
-        if (!content.trim()) { sendJson(response, { error: '没有收到正文' }, 400); return; }
-        const cleanRoot = 'C:\\Users\\win\\Documents\\deepseek-harness\\default-workspace\\novel-clean';
-        try {
-          const pipelinePath = path.join(cleanRoot, 'core', 'pipeline.mjs');
-          const { runClean } = await import(requireUrl(pipelinePath));
-          let aiClient = null;
-          if (body.ai) {
-            try {
-              const aiPath = path.join(cleanRoot, 'core', 'ai.mjs');
-              const aiMod = await import(requireUrl(aiPath));
-              const config = resolveLlmConfig(root, false);
-              const Client = aiMod.OllamaClient || aiMod.default;
-              if (Client) aiClient = new Client({ baseUrl: 'http://127.0.0.1:8090', model: config.model, timeoutMs: 900000 });
-            } catch { aiClient = null; }
-          }
-          const result = await runClean({
-            buffer: Buffer.from(content, 'utf8'),
-            name,
-            options: { ai: Boolean(aiClient), indent: 5, bookName: String(body.bookName || '').trim() },
-            aiClient,
-            onProgress: () => {},
-          });
-          const renumbered = renumberDuplicateHeadings(result.text);
-          if (renumbered.changed) console.log('章节标题重复，已重编号 ' + renumbered.changed + ' 章');
-          const structured = await buildStructuredBookAsync(renumbered.text, String(body.bookName || name.replace(/\.[^.]+$/, '')), resolveLlmConfig(root, false).model);
-          try {
-            fs.writeFileSync('work/.config/last-clean.json', JSON.stringify({
-              at: new Date().toISOString(), name, bookName: structured.bookName,
-              chapterCount: structured.chapterCount, warnings: structured.warnings || [],
-              structuredText: structured.structured,
-            }, null, 1), 'utf8');
-          } catch { /* 忽略 */ }
-          sendJson(response, {
-            ok: true,
-            name,
-            bookName: structured.bookName,
-            chapterCount: structured.chapterCount,
-            chapterWarnings: structured.warnings || [],
-            chapters: structured.chapters,
-            structuredText: structured.structured,
-            cleanDoc: structured.cleanDoc,
-            summary: result.summary,
-            issues: (result.issues || []).slice(0, 200),
-            issueCount: (result.issues || []).length,
-            text: result.text,
-          });
-        } catch (error) {
-          sendJson(response, { error: '清洗失败：' + (error.message || error) }, 500);
-        }
-        return;
-      }
-
-      // 把清洗结果直接送去编号
-      if (url.pathname === '/api/clean/number' && request.method === 'POST') {
-        const cleanJobs = 'C:\\Users\\win\\Documents\\deepseek-harness\\default-workspace\\novel-clean\\.data\\jobs';
-        if (!fs.existsSync(cleanJobs)) { sendJson(response, { error: '找不到清洗工程的数据目录' }, 400); return; }
-        const files = fs.readdirSync(cleanJobs).filter((name) => name.endsWith('.json'));
-        // 优先选"有正文且体量最大"的最近一次清洗，避免误取小测试文件
-        const candidates = [];
-        for (const name of files) {
-          const full = path.join(cleanJobs, name);
-          const stat = fs.statSync(full);
-          candidates.push({ file: full, mtime: stat.mtimeMs, name, size: stat.size });
-        }
-        candidates.sort((a, b) => b.mtime - a.mtime);
-        // 在最近 6 份里挑正文最长的那份
-        let newest = null;
-        for (const candidate of candidates.slice(0, 6)) {
-          try {
-            const parsed = JSON.parse(fs.readFileSync(candidate.file, 'utf8'));
-            const text = String(parsed.text || parsed.cleanText || '');
-            if (!newest || text.length > newest.textLength) newest = { ...candidate, textLength: text.length, parsed };
-          } catch { /* 坏文件跳过 */ }
-        }
-        newest = newest || candidates[0] || null;
-        if (!newest) { sendJson(response, { error: '还没有清洗结果，先在清洗界面跑一次' }, 400); return; }
-        const job = newest.parsed || JSON.parse(fs.readFileSync(newest.file, 'utf8'));
-        const text = String(job.text || job.cleanText || '');
-        if (!text.trim()) { sendJson(response, { error: '这份清洗结果没有正文' }, 400); return; }
-        const uploadDir = path.join(process.cwd(), 'out', 'uploads');
-        fs.mkdirSync(uploadDir, { recursive: true });
-        const name = (job.title || job.name || path.basename(newest.file, '.json')).replace(/[\\/:*?"<>|]/g, '_') + '.txt';
-        const file = path.join(uploadDir, name);
-        fs.writeFileSync(file, text, 'utf8');
-        const outDir = path.join(process.cwd(), 'out');
-        const outFile = path.join(outDir, path.basename(file, '.txt') + '.bottomup.json');
-        const { spawnSync } = await import('node:child_process');
-        const result = spawnSync(process.execPath, ['tools/number-bottomup.mjs', file, '-o', outFile], { cwd: process.cwd(), encoding: 'utf8', timeout: 600000 });
-        if (result.status !== 0) { sendJson(response, { error: (result.stderr || result.stdout || '编号失败').slice(-400) }, 500); return; }
-        const doc = JSON.parse(fs.readFileSync(outFile, 'utf8'));
-        sendJson(response, {
-          ok: true,
-          name,
-          numbered: outFile,
-          chapters: doc.totals?.chapters ?? 0,
-          paragraphs: doc.totals?.paragraphs ?? 0,
-          sentences: doc.totals?.sentences ?? 0,
-          coverage: doc.coverage || null,
-          warnings: doc.warnings || [],
-          doc: {
-            bookName: cleanDoc ? String(cleanDoc['书名'] || '') : '',
-            toc: cleanDoc ? (cleanDoc['目录'] || []) : [],
-            chapters: doc.chapters, paragraphs: doc.paragraphs, sentences: doc.sentences,
-          },
-        });
-        return;
-      }
-
-      // 小说内容编号：调用 novel-numerizer（Python，零依赖）
-      if (url.pathname === '/api/number/run' && request.method === 'POST') {
-        // 清洗 JSON 直接送进来：只对正文编号
-        const body = JSON.parse(await readBody(request));
-        let file = String(body.file || '');
-        const cleanDoc = body.cleanDoc && typeof body.cleanDoc === 'object' ? body.cleanDoc : null;
-        const content = cleanDoc ? String(cleanDoc['正文'] || '') : (typeof body.content === 'string' ? body.content : '');
-        const name = String(body.name || (cleanDoc && cleanDoc['书名']) || (file ? path.basename(file) : 'upload.txt'));
-        if (content) {
-          const uploadDir = path.join(process.cwd(), 'out', 'uploads');
-          fs.mkdirSync(uploadDir, { recursive: true });
-          file = path.join(uploadDir, name);
-          fs.writeFileSync(file, content, 'utf8');
-        }
-        if (!file || !fs.existsSync(file)) { sendJson(response, { error: '没有收到文本内容' }, 400); return; }
-        const outDir = path.join(process.cwd(), 'out');
-        fs.mkdirSync(outDir, { recursive: true });
-        const outFile = path.join(outDir, path.basename(file, path.extname(file)) + '.bottomup.json');
-        const examples = Array.isArray(body.examples) ? body.examples.filter(Boolean) : [];
-        const { spawnSync } = await import('node:child_process');
-        const argv = ['tools/number-bottomup.mjs', file, '-o', outFile];
-        if (examples.length) argv.push('--examples', JSON.stringify(examples));
-        const result = spawnSync(process.execPath, argv, { cwd: process.cwd(), encoding: 'utf8', timeout: 600000 });
-        if (result.status !== 0) { sendJson(response, { error: (result.stderr || result.stdout || '编号失败').slice(-400) }, 500); return; }
-        const doc = JSON.parse(fs.readFileSync(outFile, 'utf8'));
-        sendJson(response, {
-          ok: true,
-          numbered: outFile,
-          chapters: doc.totals?.chapters ?? 0,
-          paragraphs: doc.totals?.paragraphs ?? 0,
-          sentences: doc.totals?.sentences ?? 0,
-          coverage: doc.coverage || null,
-          warnings: doc.warnings || [],
-          doc: { chapters: doc.chapters, paragraphs: doc.paragraphs, sentences: doc.sentences },
-          log: (result.stdout || '').trim().split('\n').slice(-6),
-        });
-        return;
-      }
-
-      // 把编号 JSON 转成书籍工程
-      if (url.pathname === '/api/number/import' && request.method === 'POST') {
-        const body = JSON.parse(await readBody(request));
-        const numbered = String(body.numbered || '');
-        const title = String(body.title || '').trim() || path.basename(numbered).replace(/\.(numbered|bottomup)\.json$/i, '').replace(/\.json$/i, '');
-        if (!fs.existsSync(numbered)) { sendJson(response, { error: '找不到编号文件' }, 400); return; }
-        const workDir = path.join(root, title);
-        try {
-          const { spawnSync } = await import('node:child_process');
-          const result = spawnSync(process.execPath, ['tools/import-bottomup.mjs', numbered, workDir], { cwd: process.cwd(), encoding: 'utf8', timeout: 300000 });
-          if (result.status !== 0) { sendJson(response, { error: (result.stderr || result.stdout || '导入失败').slice(-300) }, 500); return; }
-          sendJson(response, { ok: true, work: workDir, updated: false, log: (result.stdout || '').trim().split('\n') });
-        } catch (error) {
-          sendJson(response, { error: error.message }, 500);
-        }
         return;
       }
 
@@ -4636,6 +3210,19 @@ sendJson(response, {
         return;
       }
 
+      // 一致性体检：跨层引用与新鲜度
+      if (url.pathname === '/api/integrity' && request.method === 'GET') {
+        const id = String(url.searchParams.get('id') || '');
+        const dirs = layout(path.join(root, id));
+        if (!fs.existsSync(dirs.book)) { sendJson(response, { error: '找不到这本书' }, 404); return; }
+        try {
+          const { checkIntegrity } = await import('./core/integrity.mjs');
+          sendJson(response, checkIntegrity(path.join(root, id)));
+        } catch (error) {
+          sendJson(response, { error: '体检失败：' + error.message }, 500);
+        }
+        return;
+      }
       if (url.pathname === '/api/books') { sendJson(response, listBooks(root)); return; }
 
       if (url.pathname.startsWith('/api/book/')) {
@@ -4776,6 +3363,7 @@ sendJson(response, {
       }
 
       if (url.pathname === '/' || url.pathname === '/index.html') { sendFile(response, path.join(here, 'ui', 'index.html')); return; }
+      if (url.pathname === '/novel-encoding.js') { response.setHeader('Content-Type', 'text/javascript; charset=utf-8'); fs.createReadStream(path.join(here, 'tools', 'clean-number', 'clean-core', 'encoding.mjs')).pipe(response); return; }
       const asset = path.join(here, 'ui', path.basename(url.pathname));
       if (fs.existsSync(asset)) { sendFile(response, asset); return; }
 
@@ -4786,6 +3374,7 @@ sendJson(response, {
     }
   });
 
+  server.on('close', () => { void cleanManager.close(); });
   return new Promise((resolve) => {
     // 长任务可能超过 Node 默认 5 分钟请求超时，这里放开
 server.requestTimeout = 0;
@@ -4793,7 +3382,9 @@ server.headersTimeout = 0;
 server.keepAliveTimeout = 0;
 
 server.listen(port, host, () => {
-      resolve({ server, url: `http://${host}:${port}`, close: () => server.close() });
+      const url = `http://${host}:${server.address().port}`;
+      process.env.CONSOLE_URL = url;
+      resolve({ server, url, close: () => server.close() });
     });
   });
 }

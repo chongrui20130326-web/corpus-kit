@@ -30,11 +30,15 @@ for (const chapter of doc.chapters || []) {
   const to = Number(String(chapter.to).slice(1));
   const paras = (doc.paragraphs || []).filter((p) => {
     const pFrom = Number(String(p.from).slice(1));
-    return pFrom >= from && pFrom <= to;
+    const pTo = Number(String(p.to).slice(1));
+    return pTo >= from && pFrom <= to;
   });
 
   const paragraphs = paras.map((para, pi) => {
-    const list = paraSentences.get(para.id) || [];
+    const list = (paraSentences.get(para.id) || []).filter((s) => {
+      const n = Number(String(s.id).slice(1));
+      return n >= from && n <= to;
+    });
     const pid = `${chapter.id}P${pi + 1}`;
     return {
       id: pid,
@@ -121,6 +125,7 @@ const book = {
   paragraphCount,
   sentenceCount,
   chapters,
+  frontMatter: sentences.filter((s) => Number(String(s.id).slice(1)) < Number(String(chapters[0]?.from || 'S1').slice(1))),
 };
 
 fs.mkdirSync(work, { recursive: true });

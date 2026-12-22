@@ -91,7 +91,7 @@ await chat({
 
 ## 七、在 corpus-kit 里的具体落法
 
-本技能最初是为 corpus-kit 的「5. 场景详述」提炼的，改这个项目时照下面做：
+本技能最初就是为 `J:\小说初筛\corpus-kit` 的「5. 场景详述」提炼的，改这个项目时照下面做：
 
 ```
 tools/gen-scene-details.mjs

@@ -4,13 +4,14 @@ import { logPrompt } from '../core/prompt-log.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { writeJsonAtomic } from '../core/atomic-json.mjs';
+import {modelSceneCuts,toSceneRanges} from '../core/scene-boundaries.mjs';
 
 // 确保输出目录存在（新书首次运行时 l2 可能还没建）
 function ensureOutputDir(dir) { try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 忽略 */ } }
 
 /**
  * 模型切分场景：输入带编号的句子流，模型只返回切点（句子序号），我方转成 S 区间。
- * 失败或切点非法时，退回规则切分（tools/segment-scenes.mjs 的逻辑）。
+ * 允许连续场景跨请求窗口；模型失败时明确报错，不按长度伪造切点。
  */
 
 const file = process.argv[2];
@@ -24,19 +25,6 @@ if (!file) { console.error('用法：node tools/segment-scenes-llm.mjs <book.jso
 const book = JSON.parse(fs.readFileSync(file, 'utf8'));
 let chapters = book.chapters || [];
 if (limitChapters > 0) chapters = chapters.slice(0, limitChapters);
-
-const MIN_SCENE = 6;
-const BATCH = 140;
-
-const TIME_MARK = /(次日|第二天|隔天|当晚|夜里|深夜|凌晨|清晨|早上|上午|中午|下午|傍晚|黄昏|半小时后|一小时后|几天后|一周后|一个月后|与此同时|另一边|良宵)/;
-const STOP = /[的了着是在和就都而及与或一个我们你们他们她们它们这那些什么怎么因为所以但是如果虽然]/;
-const words = (t) => new Set(String(t || '').replace(STOP, ' ').split(/[^\u4e00-\u9fa5]+/).filter((w) => w.length >= 2));
-const jaccard = (a, b) => {
-  if (!a.size || !b.size) return 0;
-  let inter = 0;
-  for (const w of a) if (b.has(w)) inter += 1;
-  return inter / (a.size + b.size - inter);
-};
 
 function chapterSentences(chapter) {
   const list = [];
@@ -52,122 +40,15 @@ function chapterSentences(chapter) {
 
 
 
-async function modelCuts(chapter, sentences) {
-  const MAX_CHARS = Number(process.env.SEGMENT_BATCH_CHARS || 4000);
-  const MIN_SENTENCES = 6;
-  const cuts = [];
-  const emptyBatches = [];
-
-  let start = 0;
-  let guard = 0;
-  while (start < sentences.length && guard < 400) {
-    guard += 1;
-
-    const batch = [];
-    let chars = 0;
-    for (let i = start; i < sentences.length; i += 1) {
-      const s = sentences[i];
-      const len = String(s.text || '').length;
-      if (batch.length >= MIN_SENTENCES && chars + len > MAX_CHARS) break;
-      batch.push(s);
-      chars += len;
-    }
-    if (!batch.length) break;
-
-    // 章尾剩余不足 6 句：不调用模型，直接并入上一场（作为该场结尾）
-    const remaining = sentences.length - start;
-    if (remaining < MIN_SENTENCES) {
-      console.log('  章尾剩余 ' + remaining + ' 句，并入上一场');
-      break;
-    }
-
-    const ask = async (strict) => {
-      const prompt = [
-        getTemplate('segment'),
-        '下面是一段连续叙述的句子，每行以句子编号开头（共 ' + batch.length + ' 句，约 ' + chars + ' 字）。',
-        '请找出「场景切换」的位置：地点变了、时间跳了、换了一组人物、或者这场戏的目的结束了。',
-        '只返回切换处的前一句编号，用 JSON：{"cuts":[编号,编号]}。',
-        strict ? '本批至少给出一个切点；如果实在没有转折，就给出本批最后一句作为切点。' : '',
-        '',
-        '【句子】',
-        batch.map((s) => s.n + '. ' + String(s.text || '').slice(0, 120)).join('\n'),
-      ].filter(Boolean).join('\n');
-
-      logPrompt(work, 'scenesview', prompt);
-      const r = await chatViaConsole({ prompt, source: 'segment-scenes-llm.mjs', maxTokens: 4096, runId: segmentRunId });
-      if (!r.ok) return [];
-      try {
-        const raw = String(r.content || '');
-        const parsed = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
-        return (parsed.cuts || []).map(Number).filter(Number.isFinite)
-          .filter((n) => n >= batch[0].n && n <= batch[batch.length - 1].n)
-          .sort((a, b) => a - b);
-      } catch { return []; }
-    };
-
-    let list = await ask(false);
-    if (!list.length) {
-      // 模型没给切点：同一批再问一次，明确要求至少一个切点
-      list = await ask(true);
-    }
-    if (!list.length) {
-      // 仍然没有：在批尾强制断开，保证场景不会无限增长
-      list = [batch[batch.length - 1].n];
-      emptyBatches.push(batch[0].n + '-' + batch[batch.length - 1].n);
-    }
-
-    cuts.push(...list);
-
-    const lastCut = list[list.length - 1];
-    const idx = sentences.findIndex((s) => s.n === lastCut);
-    start = idx >= 0 ? idx + 1 : start + batch.length;
-  }
-
-  if (emptyBatches.length) {
-    console.log('  有 ' + emptyBatches.length + ' 批模型未给切点，已在批尾强制断开：' + emptyBatches.slice(0, 5).join(','));
-  }
-
-  return [...new Set(cuts)].sort((a, b) => a - b);
-}
-
-
-function rulesCuts(sentences) {
-  const cuts = [];
-  const info = sentences.map((s) => ({ n: s.n, words: words(s.text), time: TIME_MARK.test(s.text) }));
-  for (let i = 1; i < info.length; i += 1) {
-    const prev = info[i - 1];
-    const cur = info[i];
-    let score = 0;
-    if (cur.time) score += 0.35;
-    if (jaccard(prev.words, cur.words) < 0.08) score += 0.3;
-    if (score >= 0.45) cuts.push(prev.n);
-  }
-  return cuts;
-}
-
-function toRanges(chapter, sentences, cuts, source) {
-  const numbers = sentences.map((s) => s.n);
-  const valid = [...new Set(cuts)]
-    .filter((c) => numbers.includes(c))
-    .sort((a, b) => a - b);
-  const scenes = [];
-  let start = numbers[0];
-  for (const cut of valid) {
-    if (cut - start + 1 < MIN_SCENE) continue;          // 太短，跳过这个切点
-    scenes.push({ start, end: cut });
-    start = cut + 1;
-  }
-  if (start <= numbers[numbers.length - 1]) scenes.push({ start, end: numbers[numbers.length - 1] });
-
-  return scenes.map((range, index) => ({
-    chapterId: chapter.id,
-    chapterTitle: chapter.title || '',
-    from: `S${range.start}`,
-    to: `S${range.end}`,
-    sentences: range.end - range.start + 1,
-    source,
-    order: index + 1,
-  }));
+async function modelCuts(chapter,sentences) {
+  return modelSceneCuts(sentences,{
+    template:getTemplate('segment').replace(/\{\{补充要求\}\}/g,''),
+    maxChars:Number(process.env.SEGMENT_BATCH_CHARS||4000),
+    chat:async prompt=>{
+      logPrompt(work,'scenesview',prompt);
+      return chatViaConsole({prompt,source:'segment-scenes-llm.mjs',model:MODEL,maxTokens:1024,temperature:0,maxAttempts:3,runId:segmentRunId});
+    },
+  });
 }
 
 // 开跑前把上一轮结果挪走：运行期间不会展示旧场数，失败也能找回
@@ -198,7 +79,7 @@ try {
   }
 } catch { /* 忽略 */ }
 
-const doneChapters = new Set(fs.existsSync(progressPath) ? (JSON.parse(fs.readFileSync(progressPath, 'utf8')).chapters || []) : []);
+const doneChapters = new Set((fs.existsSync(progressPath) ? (JSON.parse(fs.readFileSync(progressPath, 'utf8')).chapters || []) : []).filter(id=>partialIds.has(id)));
 const saveChapter = (chapterId, scenes) => {
   if (scenes.length) fs.appendFileSync(partialPath, scenes.map((x) => JSON.stringify(x)).join('\n') + '\n', 'utf8');
   doneChapters.add(chapterId);
@@ -210,11 +91,13 @@ for (const chapter of chapters) {
   if (doneChapters.has(chapter.id)) continue;
   const sentences = chapterSentences(chapter);
   if (!sentences.length) continue;
-  let cuts = await modelCuts(chapter, sentences);
-  let source = 'model';
-  if (!cuts || !cuts.length) { cuts = rulesCuts(sentences); source = 'rules'; }
-  if (source === 'model') modelUsed += 1; else ruleUsed += 1;
-  const ranges = toRanges(chapter, sentences, cuts, source);
+  let ranges;
+  try { ranges=toSceneRanges(chapter,sentences,await modelCuts(chapter,sentences),'model'); }
+  catch(error){
+    writeJsonAtomic(path.join(work,'segmentation.verify.json'),{ok:false,checkedAt:new Date().toISOString(),errors:[chapter.id+'：'+error.message]});
+    console.error('场景切分失败：'+chapter.id+'：'+error.message);process.exit(4);
+  }
+  modelUsed+=1;
   all.push(...ranges);
   saveChapter(chapter.id, ranges);
 }
@@ -231,84 +114,7 @@ if (fs.existsSync(partialPath)) {
 }
 
 
-// 合并过短场景：同章内 < MIN 句的场景并入相邻场景（优先并前一场，章首并后一场）
-function mergeSmallScenes(scenes, min = 20, textOf = null, maxChars = 4000) {
-  const MIN = Number(min) || 20;
-  const MAXC = Number(maxChars) || 4000;
-  const charsOf = (s) => {
-    if (!textOf) {
-      const a = Number(String(s.from).slice(1));
-      const b = Number(String(s.to).slice(1));
-      return (b - a + 1) * 30;
-    }
-    const a = Number(String(s.from).slice(1));
-    const b = Number(String(s.to).slice(1));
-    let n = 0;
-    for (let i = a; i <= b; i += 1) n += String(textOf.get(i) || '').length;
-    return n;
-  };
-
-  const byChapter = new Map();
-  for (const s of scenes) {
-    if (!byChapter.has(s.chapterId)) byChapter.set(s.chapterId, []);
-    byChapter.get(s.chapterId).push(s);
-  }
-
-  const out = [];
-  for (const list of byChapter.values()) {
-    list.sort((a, b) => Number(String(a.from).slice(1)) - Number(String(b.from).slice(1)));
-    const merged = list.map((s) => ({ ...s }));
-    let i = 0;
-    while (i < merged.length) {
-      const cur = merged[i];
-      const size = Number(cur.sentences) || (Number(String(cur.to).slice(1)) - Number(String(cur.from).slice(1)) + 1);
-      if (size >= MIN || merged.length === 1) { i += 1; continue; }
-
-      const prev = merged[i - 1];
-      const next = merged[i + 1];
-      const curChars = charsOf(cur);
-
-      // 只在合并后不超过字数上限时才并
-      if (prev) {
-        const combined = charsOf(prev) + curChars;
-        if (combined <= MAXC) {
-          prev.to = cur.to;
-          prev.sentences = (Number(prev.sentences) || 0) + size;
-          prev.source = prev.source || cur.source;
-          merged.splice(i, 1);
-          continue;
-        }
-      }
-      if (next) {
-        const combined = charsOf(next) + curChars;
-        if (combined <= MAXC) {
-          next.from = cur.from;
-          next.sentences = (Number(next.sentences) || 0) + size;
-          merged.splice(i, 1);
-          continue;
-        }
-      }
-      i += 1;
-    }
-    out.push(...merged);
-  }
-
-  // 按章节排序
-  const chapterNo = (id) => Number(String(id || '').replace(/\D/g, ''));
-  out.sort((a, b) => (chapterNo(a.chapterId) - chapterNo(b.chapterId)) || (Number(String(a.from).slice(1)) - Number(String(b.from).slice(1))));
-  return out;
-}
-
-
-const sentenceTextForMerge = new Map();
-{
-  for (const chapter of chapters) for (const s of chapterSentences(chapter)) sentenceTextForMerge.set(s.n, String(s.text || ''));
-}
-const mergedScenes = mergeSmallScenes(all, 20, sentenceTextForMerge, Number(process.env.SEGMENT_BATCH_CHARS || 4000));
-
-all.length = 0;
-all.push(...mergedScenes);
-
+// 保留模型识别的真实短场和长场，不按句数合并或二次切开。
 all.sort((a, b) => {
   const ca = Number(String(a.chapterId || '').replace(/\D/g, '')) || 0;
   const cb = Number(String(b.chapterId || '').replace(/\D/g, '')) || 0;
@@ -320,7 +126,7 @@ all.forEach((scene, index) => { scene.sceneId = `SC${String(index + 1).padStart(
 // 写盘前校验：覆盖全部句子、无重复、无遗漏、内容与原文一致
 {
   const errors = [];
-  const warnings = [];
+  const warnings = all.filter(scene=>scene.sentences<6||scene.sentences>120).slice(0,20).map(scene=>scene.sceneId+'：'+scene.sentences+' 句，建议人工核对语义边界；长度不自动改变切点');
 
   // 原文句子表：句号 → 文本
   const original = new Map();
@@ -415,8 +221,8 @@ const doc = {
     scenes: all.length,
     sentences: all.reduce((sum, s) => sum + s.sentences, 0),
     avgSentences: Number((all.reduce((sum, s) => sum + s.sentences, 0) / Math.max(1, all.length)).toFixed(1)),
-    modelChapters: modelUsed,
-    ruleChapters: ruleUsed,
+    modelChapters: new Set(all.filter(scene=>scene.source==='model').map(scene=>scene.chapterId)).size,
+    ruleChapters: new Set(all.filter(scene=>scene.source!=='model').map(scene=>scene.chapterId)).size,
   },
   scenes: all,
 };

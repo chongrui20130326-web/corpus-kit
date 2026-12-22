@@ -63,13 +63,10 @@ async function waitGateway(maxMs = 900000) {
   const start = Date.now();
   while (Date.now() - start < maxMs) {
     try {
-      const r = await fetch('http://127.0.0.1:8090/v1/chat/completions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer local' },
-        body: JSON.stringify({ model: MODEL, messages: [{ role: 'user', content: '好' }], max_tokens: 2, stream: false, reasoning_effort: 'none' }),
-      });
-      if (r.ok) return true;
-      if (r.status === 503) { console.log('网关 503（手动模式），等待'); }
+      const url = (process.env.CONSOLE_URL || 'http://127.0.0.1:4173').replace(/\/+$/, '') + '/api/console/models';
+      const r = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (r.ok && (await r.json()).ok) return true;
+      if (r.status === 503) console.log('模型控制台未就绪，等待');
     } catch { /* 忽略 */ }
     await new Promise((res) => setTimeout(res, 15000));
   }

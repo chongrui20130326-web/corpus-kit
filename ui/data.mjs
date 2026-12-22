@@ -9,13 +9,15 @@ const read = (file, fallback = null) => {
 export function listBooks(root) {
   if (!fs.existsSync(root)) return [];
   return fs.readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !/\.bak($|-)/.test(entry.name))
     .map((entry) => {
       const dir = path.join(root, entry.name);
       const book = read(path.join(dir, 'book.json'));
       if (!book) return null;
       const index = read(path.join(dir, 'l3', 'scene-index.json'));
-      const scenes = index?.scenes?.length ?? 0;
+      // 场景数优先取 l3 索引，其次取 l2 场景切分结果
+      const l2Scenes = read(path.join(dir, 'l2', 'scenes-llm.json'));
+      const scenes = index?.scenes?.length ?? (l2Scenes?.scenes?.length || 0);
       return {
         id: entry.name,
         title: book.title,
